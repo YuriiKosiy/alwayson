@@ -18,10 +18,15 @@ import (
 // Changes to a workflow's commands are made behind one of these, so that a job
 // started by an earlier release still replays (replay_test.go).
 const (
-	changeSayFailure = "rca-says-why-it-failed"
-	changeSayUnread  = "rca-says-what-it-did-not-pass-on"
-	changeCheck      = "watch-checks-the-cluster"
+	changeSayFailure    = "rca-says-why-it-failed"
+	changeSayUnread     = "rca-says-what-it-did-not-pass-on"
+	changeCheck         = "watch-checks-the-cluster"
+	changeWatchGoesOn   = "watch-goes-on-after-a-failed-check"
+	changeSayLoopFailed = "loops-say-why-they-failed"
 )
+
+// maxFailedChecks ends a watch that cannot look any more.
+const maxFailedChecks = 3
 
 const (
 	spotPrefix      = "ao-"
@@ -397,6 +402,7 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 	}()
 
 	outcome := "stopped"
+	failed := 0 // checks in a row
 	for {
 		stop, err := waitForCheck(ctx, control, &every, deadline, &asked)
 		if err != nil {
@@ -419,8 +425,23 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 			Goal: fmt.Sprintf("Problem: %s\nNamespace: %s\nEarlier report:\n%s\n\nCheck whether it is still there.",
 				in.Subject, orAll(in.Namespace), truncate(in.Report, 3000))}, nil)
 		if err != nil {
-			return Report{}, err
+			if ctx.Err() != nil || workflow.GetVersion(ctx, changeWatchGoesOn, workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+				return Report{}, err
+			}
+			// One failed check is not the end of a long watch.
+			failed++
+			note := "This check failed: " + truncate(errText(err), 300)
+			st.Checks = append(st.Checks, note)
+			post(ctx, in.Room, leaderUser, note)
+			if failed >= maxFailedChecks || !workflow.Now(ctx).Before(deadline) {
+				outcome = "could not be checked"
+				break
+			}
+			a.suspend(ctx)
+			st.State = "waiting (spot suspended)"
+			continue
 		}
+		failed = 0
 		if v.Resolved && workflow.GetVersion(ctx, changeCheck, workflow.DefaultVersion, 1) == 1 {
 			var h Health
 			err := workflow.ExecuteActivity(chatCtx(ctx), leaderActs.Check, in.Namespace, in.Object).Get(ctx, &h)
@@ -557,6 +578,7 @@ func ReflectionWorkflow(ctx workflow.Context, in ReflectionInput) (Report, error
 		// Keep the cool-down below, so a broken model is not retried at once.
 		workflow.GetLogger(ctx).Warn("reflection failed", "error", err)
 		report = Report{Kind: KindReflection, Text: "failed: " + errText(err)}
+		sayFailed(ctx, fmt.Sprintf("I could not reflect on %d observations", len(pending)), err)
 	}
 
 	pending = nil
@@ -631,6 +653,13 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 	return report, nil
 }
 
+// sayFailed tells the team room about a loop nobody is waiting on.
+func sayFailed(ctx workflow.Context, what string, err error) {
+	if ctx.Err() == nil && workflow.GetVersion(ctx, changeSayLoopFailed, workflow.DefaultVersion, 1) == 1 {
+		post(ctx, openRoom(ctx, teamRoom, "alwayson team"), leaderUser, what+": "+truncate(errText(err), 300))
+	}
+}
+
 // ReasoningWorkflow is the routine pass. It starts a spot only when the
 // leader has something to look at.
 func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) {
@@ -648,6 +677,7 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 	defer a.stop(ctx)
 	res, err := a.run(ctx, SpotInput{Kind: KindReasoning, Model: in.Model, MaxCalls: in.MaxSteps, Goal: "Current state:\n" + snapshot}, nil)
 	if err != nil {
+		sayFailed(ctx, "The routine review failed", err)
 		return Report{}, err
 	}
 	text := res.Text

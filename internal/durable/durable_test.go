@@ -514,3 +514,34 @@ func TestRememberTakesASentenceWithACommaAndAnEqualsSign(t *testing.T) {
 	require.Equal(t, "not ready; find out why x 1", about)
 	require.Equal(t, "rca report: not ready, find out why x=1", title)
 }
+
+func TestAFailedCheckDoesNotEndTheWatch(t *testing.T) {
+	e := env(t)
+	spawns(e)
+	remembers(e)
+	e.OnActivity(leaderActs.Check, mock.Anything, mock.Anything, mock.Anything).Return(Health{Known: true, Healthy: true, Detail: "ok"}, nil)
+	e.OnWorkflow(SpotWorkflowName, mock.Anything, mock.Anything).Return(SpotResult{}, errors.New("model quota")).Once()
+	e.OnWorkflow(SpotWorkflowName, mock.Anything, mock.Anything).Return(SpotResult{Resolved: true, Summary: "gone"}, nil)
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Model: fake, Every: time.Minute, For: time.Hour})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "resolved. gone")
+}
+
+func TestAWatchThatCannotLookGivesUp(t *testing.T) {
+	e := env(t)
+	spawns(e)
+	remembers(e)
+	e.OnWorkflow(SpotWorkflowName, mock.Anything, mock.Anything).Return(SpotResult{}, errors.New("model quota"))
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Model: fake, Every: time.Minute, For: time.Hour})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "could not be checked")
+	e.AssertNumberOfCalls(t, "Suspend", maxFailedChecks-1)
+}
