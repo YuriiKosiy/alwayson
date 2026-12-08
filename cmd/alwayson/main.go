@@ -309,6 +309,10 @@ func run() error {
 	if cfg.MCPListen != "" {
 		info := version.Current(cluster.Context, cluster.Server)
 		srv := mcpserver.New(cfg.MCPListen, info, log, sources)
+		if leader != nil {
+			srv.AddRunner(leader.Tools(nil))
+			tools = leader.Tools(tools) // chat and voice
+		}
 		if cfg.UI {
 			srv.Handle("/", newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker, tools))
 		}

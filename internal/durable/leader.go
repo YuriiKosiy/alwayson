@@ -61,6 +61,15 @@ func (a *LeaderActivities) Spawn(ctx context.Context, name string) error {
 	return nil
 }
 
+// Suspend checkpoints a sub-agent and frees its worker until Spawn resumes it.
+func (a *LeaderActivities) Suspend(ctx context.Context, name string) error {
+	out, err := a.deps.Runner(ctx, "suspend", "task", name)
+	if err != nil && !strings.Contains(strings.ToLower(out), "suspended") {
+		return fmt.Errorf("ax suspend: %w: %s", err, truncate(out, 400))
+	}
+	return nil
+}
+
 // Remove deletes the sub-agent's task. A task that is gone is fine.
 func (a *LeaderActivities) Remove(ctx context.Context, name string) error {
 	out, err := a.deps.Runner(ctx, "delete", "task", name)
@@ -144,6 +153,7 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		w.RegisterWorkflow(RCAWorkflow)
 		w.RegisterWorkflow(ReflectionWorkflow)
 		w.RegisterWorkflow(ReasoningWorkflow)
+		w.RegisterWorkflow(WatchWorkflow)
 		w.RegisterActivity(&LeaderActivities{o: o, deps: deps})
 		if err := w.Start(); err != nil {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("leader worker not started")
@@ -214,6 +224,7 @@ func (l *Leader) feed(ctx context.Context, c client.Client) {
 			_, err := c.SignalWithStartWorkflow(ctx, reflectionID, SignalObservations, batch,
 				client.StartWorkflowOptions{ID: reflectionID, TaskQueue: LeaderQueue}, ReflectionWorkflow, ReflectionInput{
 					Quiet: l.o.ReflectionQuiet, MaxWait: l.o.ReflectionMaxWait, MinGap: l.o.ReflectionMinGap, MaxSteps: l.o.MaxSteps,
+					Escalate: l.o.Escalate, Every: l.o.WatchEvery, For: l.o.WatchFor,
 				})
 			if err != nil {
 				l.o.Log.Warn().Err(err).Str("component", "durable").Int("observations", len(batch)).Msg("reflection signal failed")
@@ -243,10 +254,16 @@ func (l *Leader) StartRCA(ctx context.Context, req RCARequest) (string, error) {
 	if req.MaxSteps <= 0 || req.MaxSteps > l.o.MaxSteps {
 		req.MaxSteps = l.o.MaxSteps
 	}
+	if req.Every <= 0 {
+		req.Every = l.o.WatchEvery
+	}
+	if req.For <= 0 || req.For > l.o.WatchFor {
+		req.For = l.o.WatchFor
+	}
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:                       fmt.Sprintf("rca-%d", time.Now().UnixNano()),
 		TaskQueue:                LeaderQueue,
-		WorkflowExecutionTimeout: 30 * time.Minute,
+		WorkflowExecutionTimeout: 2 * time.Hour,
 	}, RCAWorkflow, req)
 	if err != nil {
 		return "", err
@@ -284,6 +301,18 @@ func (l *Leader) Status(ctx context.Context, id string) (Status, error) {
 	var st Status
 	err = v.Get(&st)
 	return st, err
+}
+
+// ControlWatch stops a watch or changes how often it checks.
+func (l *Leader) ControlWatch(ctx context.Context, id string, m WatchControl) error {
+	c, err := l.conn()
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(id, "watch-") {
+		return errors.New("id is not a watch")
+	}
+	return c.SignalWorkflow(ctx, id, "", SignalWatch, m)
 }
 
 // Reason runs the routine pass now.

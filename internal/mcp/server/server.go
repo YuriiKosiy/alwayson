@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"github.com/google/jsonschema-go/jsonschema"
 	"net"
@@ -94,6 +95,33 @@ func New(addr string, info version.Info, log zerolog.Logger, src Sources) *Serve
 // Call before Start.
 func (s *Server) Handle(pattern string, h http.Handler) {
 	s.mux.Handle(pattern, h)
+}
+
+// AddRunner offers a runner's tools on /mcp too. Call before Start.
+func (s *Server) AddRunner(r ToolRunner) {
+	for _, spec := range r.Specs() {
+		name := spec.Name
+		s.mcp.AddTool(&mcp.Tool{Name: name, Description: spec.Description, InputSchema: spec.InputSchema},
+			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				args := map[string]any{}
+				if raw := req.Params.Arguments; len(raw) > 0 {
+					if err := json.Unmarshal(raw, &args); err != nil {
+						return nil, err
+					}
+				}
+				out, err := r.Call(ctx, name, args)
+				if err != nil {
+					res := &mcp.CallToolResult{}
+					res.SetError(err)
+					return res, nil
+				}
+				b, err := json.Marshal(out)
+				if err != nil {
+					return nil, err
+				}
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}, StructuredContent: out}, nil
+			})
+	}
 }
 
 // Handler returns the HTTP handler (for tests).

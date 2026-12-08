@@ -13,6 +13,7 @@ import (
 //
 //	POST /api/durable/rca       {"Subject":"...","Namespace":"..."}  start, answer with the first hypothesis
 //	GET  /api/durable/rca/{id}  where the investigation is
+//	POST /api/durable/watch/{id} {"Stop":true} or {"Every":60000000000}
 //	POST /api/durable/reason    run the routine pass now
 func (l *Leader) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -45,6 +46,19 @@ func (l *Leader) Handler() http.Handler {
 	mux.HandleFunc("GET /api/durable/rca/{id}", func(w http.ResponseWriter, r *http.Request) {
 		st, err := l.Status(r.Context(), r.PathValue("id"))
 		reply(w, statusFor(err), st, err)
+	})
+	mux.HandleFunc("POST /api/durable/watch/{id}", func(w http.ResponseWriter, r *http.Request) {
+		var m WatchControl
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			reply(w, http.StatusUnsupportedMediaType, nil, errors.New("Content-Type must be application/json"))
+			return
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&m); err != nil {
+			reply(w, http.StatusBadRequest, nil, err)
+			return
+		}
+		err := l.ControlWatch(r.Context(), r.PathValue("id"), m)
+		reply(w, statusFor(err), map[string]string{"state": "sent"}, err)
 	})
 	mux.HandleFunc("POST /api/durable/reason", func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {

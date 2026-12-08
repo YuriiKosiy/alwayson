@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 	"google.golang.org/genai"
 
 	"github.com/triageagent-dev/alwayson/internal/llm"
@@ -191,4 +192,97 @@ func TestSpawnFillsTheTemplateAndResumes(t *testing.T) {
 
 	require.Equal(t, []string{"get", "apply", "resume"}, calls)
 	require.Equal(t, "name: ao-rca-1 token: tok ca: Q0E=", applied)
+}
+
+func decision(name string, args map[string]any) GenerateOutput {
+	return GenerateOutput{Calls: []llm.ToolCall{{Name: name, Args: args}}}
+}
+
+func TestReflectionEscalatesToAnRCAThatOutlivesIt(t *testing.T) {
+	e := env(t)
+	spawns(e)
+	e.RegisterWorkflow(RCAWorkflow)
+	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, in GenerateInput) (GenerateOutput, error) {
+			if in.Decide == DecideEscalate {
+				return decision(DecideEscalate, map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found"}), nil
+			}
+			return GenerateOutput{Text: "ego is broken"}, nil
+		})
+	e.OnActivity(leaderActs.Remember, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	var asked RCARequest
+	e.OnWorkflow(RCAWorkflow, mock.Anything, mock.Anything).Return(
+		func(_ workflow.Context, r RCARequest) (Report, error) { asked = r; return Report{}, nil })
+	e.RegisterDelayedCallback(func() {
+		e.SignalWorkflow(SignalObservations, []Observation{{Kind: "event", Namespace: "ego", Object: "HelmChart/ego-ego", Reason: "ChartPullError"}})
+	}, 0)
+
+	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: time.Second, MaxWait: time.Minute, MinGap: time.Minute, Escalate: true})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Equal(t, "rca-auto-ego-helmrelease-ego", r.Started)
+	require.Equal(t, "chart not found", asked.Subject)
+	require.True(t, asked.Watch)
+}
+
+func TestWatchSuspendsBetweenChecksUntilResolved(t *testing.T) {
+	e := env(t)
+	spawns(e)
+	e.OnActivity(leaderActs.Suspend, mock.Anything, mock.Anything).Return(nil)
+	checks := 0
+	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, in GenerateInput) (GenerateOutput, error) {
+			if in.Decide == DecideVerdict {
+				checks++
+				return decision(DecideVerdict, map[string]any{"resolved": checks == 3, "summary": "looked"}), nil
+			}
+			return GenerateOutput{Text: "looked"}, nil
+		})
+	e.OnActivity(leaderActs.Remember, mock.Anything, KindWatch, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Every: 5 * time.Minute, For: time.Hour})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "resolved")
+	require.Equal(t, 3, checks)
+	e.AssertNumberOfCalls(t, "Suspend", 2)
+	e.AssertNumberOfCalls(t, "Remove", 1)
+}
+
+func TestWatchStopsOnSignalWithoutStartingAnAgent(t *testing.T) {
+	e := env(t)
+	e.OnActivity(leaderActs.Remember, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalWatch, WatchControl{Stop: true}) }, time.Minute)
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x"})
+
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "stopped")
+	e.AssertNotCalled(t, "Spawn", mock.Anything, mock.Anything)
+}
+
+func TestDecisionForcesTheTool(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	ae := s.NewTestActivityEnvironment()
+	m := &seenLLM{}
+	acts := &AgentActivities{LLM: m, Model: "m"}
+	ae.RegisterActivity(acts)
+
+	_, err := ae.ExecuteActivity(acts.Generate, GenerateInput{Decide: DecideVerdict, WithTools: true})
+
+	require.NoError(t, err)
+	require.Equal(t, DecideVerdict, m.req.ForceTool)
+	require.Len(t, m.req.Tools, 1)
+}
+
+func TestToolSchemasBuild(t *testing.T) {
+	specs := (&Leader{}).Tools(nil).Specs()
+	require.Len(t, specs, 4)
+	_, err := (&Leader{}).Tools(nil).Call(context.Background(), "start_rca", map[string]any{"subject": "x"})
+	require.ErrorIs(t, err, ErrNotReady)
 }

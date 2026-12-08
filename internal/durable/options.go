@@ -33,6 +33,9 @@ type Options struct {
 	ReflectionMaxWait time.Duration
 	ReflectionMinGap  time.Duration
 	MaxSteps          int
+	Escalate          bool
+	WatchEvery        time.Duration
+	WatchFor          time.Duration
 
 	Log zerolog.Logger
 }
@@ -50,6 +53,9 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&o.ReflectionQuiet, "observe-quiet", 45*time.Second, "reflect after this long without a new observation")
 	fs.DurationVar(&o.ReflectionMaxWait, "observe-max-wait", 5*time.Minute, "reflect at the latest this long after the first observation")
 	fs.DurationVar(&o.ReflectionMinGap, "observe-min-gap", 15*time.Minute, "shortest time between two reflection runs")
+	fs.BoolVar(&o.Escalate, "observe-escalate", true, "let a reflection start an RCA for a problem that is still breaking something")
+	fs.DurationVar(&o.WatchEvery, "watch-every", defaultWatchEvery, "time between two checks of a watch")
+	fs.DurationVar(&o.WatchFor, "watch-for", defaultWatchFor, "longest a watch runs")
 	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model turns one investigation may take")
 }
 

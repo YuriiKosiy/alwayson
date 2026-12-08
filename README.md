@@ -16,7 +16,13 @@ where every model call and tool call is one activity.
 |---|---|---|
 | Reflection | Warning events and issue changes | Signal with Start, event accumulator, Continue-As-New |
 | Reasoning | a Temporal Schedule (`--reasoning-interval`) | schedule, overlap skip |
-| RCA | on demand | early return (Update), fan-out, heartbeats, worker-specific task queue |
+| RCA | on demand (HTTP, chat, voice, MCP), or a reflection's decision | early return (Update), fan-out, heartbeats, worker-specific task queue, child workflow |
+| Watch (long-running) | an RCA with `watch` | updatable timer, signals; the sub-agent is suspended between checks |
+
+The leader decides: after reflecting, the model must answer with an `escalate`
+decision, and a yes starts `rca-auto-<namespace>-<object>`, which stays open
+while its watch runs, so one problem is investigated once. Chat, voice and MCP
+clients get `start_rca`, `get_investigation`, `control_watch`, `run_reasoning`.
 
 ```
 curl -X POST localhost:8090/api/durable/rca -H 'Content-Type: application/json' \

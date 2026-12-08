@@ -44,7 +44,13 @@ func (a *AgentActivities) Generate(ctx context.Context, in GenerateInput) (Gener
 		}
 		req.Turns = append(req.Turns, turn)
 	}
-	if in.WithTools && a.Tools != nil {
+	if in.Decide != "" {
+		d, ok := decisions[in.Decide]
+		if !ok {
+			return GenerateOutput{}, temporal.NewNonRetryableApplicationError("unknown decision "+in.Decide, "BadDecision", nil)
+		}
+		req.Tools, req.ForceTool = []llm.ToolDecl{d}, d.Name
+	} else if in.WithTools && a.Tools != nil {
 		for _, s := range a.Tools.Specs() {
 			req.Tools = append(req.Tools, llm.ToolDecl{Name: s.Name, Description: s.Description, Schema: s.InputSchema})
 		}
@@ -64,6 +70,29 @@ func (a *AgentActivities) Generate(ctx context.Context, in GenerateInput) (Gener
 		}
 	}
 	return out, nil
+}
+
+func object(required []string, props map[string]any) map[string]any {
+	return map[string]any{"type": "object", "properties": props, "required": required}
+}
+
+func property(kind, description string) map[string]any {
+	return map[string]any{"type": kind, "description": description}
+}
+
+var decisions = map[string]llm.ToolDecl{
+	DecideEscalate: {Name: DecideEscalate, Description: "Decide whether to start a root cause analysis.", Schema: object(
+		[]string{"escalate", "namespace", "object", "subject"}, map[string]any{
+			"escalate":  property("boolean", "true to start one"),
+			"namespace": property("string", "namespace of the broken object"),
+			"object":    property("string", "Kind/name of the broken object"),
+			"subject":   property("string", "the problem in one sentence"),
+		})},
+	DecideVerdict: {Name: DecideVerdict, Description: "State whether the watched problem is gone.", Schema: object(
+		[]string{"resolved", "summary"}, map[string]any{
+			"resolved": property("boolean", "true when the problem is gone"),
+			"summary":  property("string", "what you see now, in one or two sentences"),
+		})},
 }
 
 // CallTool runs one tool.

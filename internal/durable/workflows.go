@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -26,6 +27,7 @@ const baseSystem = "You are a sub-agent of alwayson, a read-only Kubernetes tria
 var systems = map[string]string{
 	KindRCA:        baseSystem + " Task: find the root cause of the problem you are given.",
 	KindReflection: baseSystem + " Task: reflect on the new observations. Say which belong together, which are noise, and which need attention.",
+	KindWatch:      baseSystem + " Task: check whether a known problem is still there.",
 	KindReasoning:  baseSystem + " Task: routine review of the cluster's current state. Report only what needs attention.",
 }
 
@@ -175,6 +177,38 @@ func (a *subAgent) investigate(ctx workflow.Context, system string, turns []Turn
 	}
 }
 
+// decide has the model answer with a structured decision.
+func (a *subAgent) decide(ctx workflow.Context, system, decision, prompt string, into any) error {
+	out, err := a.generate(ctx, GenerateInput{System: system, Turns: []Turn{{Role: "user", Text: prompt}}, Decide: decision})
+	if err != nil {
+		return err
+	}
+	for _, c := range out.Calls {
+		if c.Name == decision {
+			return json.Unmarshal([]byte(toJSON(c.Args)), into)
+		}
+	}
+	return fmt.Errorf("the model made no %s decision", decision)
+}
+
+func (a *subAgent) suspend(ctx workflow.Context) {
+	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Suspend, a.name).Get(ctx, nil); err != nil {
+		workflow.GetLogger(ctx).Warn("sub-agent not suspended", "agent", a.name, "error", err)
+	}
+}
+
+// slug makes a workflow id part out of a namespace and an object name.
+func slug(parts ...string) string {
+	s := strings.ToLower(strings.Join(parts, "-"))
+	s = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '-'
+	}, s)
+	return truncate(strings.Trim(s, "-"), 80)
+}
+
 func remember(ctx workflow.Context, kind, about, text string) {
 	if strings.TrimSpace(text) == "" {
 		return
@@ -234,7 +268,14 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		return fail(err)
 	}
 	agent, st.Agent = a, a.name
-	defer a.stop(ctx)
+	stopped := false
+	stop := func() {
+		if !stopped {
+			stopped = true
+			a.stop(ctx)
+		}
+	}
+	defer stop()
 
 	st.State = "collecting evidence"
 	events := map[string]any{}
@@ -267,12 +308,144 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 	if err != nil {
 		return fail(err)
 	}
-	st.State, st.Report, done = "done", text, true
+	st.Report, done = text, true
 	remember(ctx, KindRCA, req.Subject, text)
+	stop() // free the worker before the long wait
+	report := Report{Kind: KindRCA, Agent: a.name, Text: text, Steps: a.steps}
+	if req.Watch {
+		// The RCA stays open while the watch runs, so the same problem is not
+		// escalated again.
+		id := "watch-" + workflow.GetInfo(ctx).WorkflowExecution.ID
+		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: id, TaskQueue: LeaderQueue})
+		st.State, st.Watch, report.Started = "watching", id, id
+		var watched Report
+		if err := workflow.ExecuteChildWorkflow(cctx, WatchWorkflow, WatchInput{
+			Subject: req.Subject, Namespace: req.Namespace, Report: text, Every: req.Every, For: req.For, MaxSteps: req.MaxSteps,
+		}).Get(ctx, &watched); err != nil {
+			workflow.GetLogger(ctx).Warn("watch failed", "error", err)
+		}
+	}
+	st.State = "done"
 	if err := workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) }); err != nil {
 		return Report{}, err
 	}
-	return Report{Kind: KindRCA, Agent: a.name, Text: text, Steps: a.steps}, nil
+	return report, nil
+}
+
+const (
+	defaultWatchEvery = 5 * time.Minute
+	defaultWatchFor   = 30 * time.Minute
+	minWatchEvery     = 30 * time.Second
+)
+
+// WatchWorkflow is the long-running task: wait on a durable timer (which a
+// signal can change or end), wake the sub-agent, check, suspend it again,
+// until the problem is gone or the time is up.
+func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
+	every, length := in.Every, in.For
+	if every <= 0 {
+		every = defaultWatchEvery
+	}
+	every = max(every, minWatchEvery)
+	if length <= 0 {
+		length = defaultWatchFor
+	}
+	st := Status{State: "waiting"}
+	if err := workflow.SetQueryHandler(ctx, QueryStatus, func() (Status, error) { return st, nil }); err != nil {
+		return Report{}, err
+	}
+	control := workflow.GetSignalChannel(ctx, SignalWatch)
+	deadline := workflow.Now(ctx).Add(length)
+	var a *subAgent
+	defer func() {
+		if a != nil {
+			a.stop(ctx)
+		}
+	}()
+
+	outcome := "stopped"
+	for {
+		stop, err := waitForCheck(ctx, control, &every, deadline)
+		if err != nil {
+			return Report{}, err
+		}
+		if stop {
+			break
+		}
+		st.State = "checking"
+		if a == nil {
+			if a, err = startAgent(ctx, KindWatch); err != nil {
+				return Report{}, err
+			}
+			st.Agent = a.name
+		} else if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Spawn, a.name).Get(ctx, nil); err != nil {
+			return Report{}, err
+		}
+		prompt := fmt.Sprintf("Problem: %s\nNamespace: %s\nEarlier report:\n%s", in.Subject, orAll(in.Namespace), truncate(in.Report, 3000))
+		text, err := a.investigate(ctx, systems[KindWatch], []Turn{{Role: "user", Text: prompt + "\n\nCheck with your tools whether it is still there."}}, min(in.MaxSteps, 4))
+		if err != nil {
+			return Report{}, err
+		}
+		var v Verdict
+		if err := a.decide(ctx, systems[KindWatch], DecideVerdict, prompt+"\n\nWhat you found now:\n"+text, &v); err != nil {
+			return Report{}, err
+		}
+		st.Checks = append(st.Checks, v.Summary)
+		if v.Resolved {
+			outcome = "resolved"
+			break
+		}
+		if !workflow.Now(ctx).Before(deadline) {
+			outcome = "still there when the watch ended"
+			break
+		}
+		a.suspend(ctx)
+		st.State = "waiting (sub-agent suspended)"
+	}
+	st.State = outcome
+	text := fmt.Sprintf("%s: %s", in.Subject, outcome)
+	if n := len(st.Checks); n > 0 {
+		text += ". " + st.Checks[n-1]
+	}
+	remember(ctx, KindWatch, in.Subject, text)
+	return Report{Kind: KindWatch, Text: text}, nil
+}
+
+// waitForCheck waits until the next check is due. A signal can move it or end
+// the watch.
+func waitForCheck(ctx workflow.Context, control workflow.ReceiveChannel, every *time.Duration, deadline time.Time) (stop bool, err error) {
+	next := workflow.Now(ctx).Add(*every)
+	for {
+		until := next
+		if deadline.Before(until) {
+			until = deadline
+		}
+		wait := until.Sub(workflow.Now(ctx))
+		if wait <= 0 {
+			return false, nil
+		}
+		due := false
+		tctx, cancel := workflow.WithCancel(ctx)
+		sel := workflow.NewSelector(ctx)
+		sel.AddReceive(control, func(c workflow.ReceiveChannel, _ bool) {
+			var m WatchControl
+			c.Receive(ctx, &m)
+			stop = m.Stop
+			if m.Every > 0 {
+				*every = max(m.Every, minWatchEvery)
+				next = workflow.Now(ctx).Add(*every)
+			}
+		})
+		sel.AddFuture(workflow.NewTimer(tctx, wait), func(workflow.Future) { due = true })
+		sel.Select(ctx)
+		cancel()
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if stop || due {
+			return stop, nil
+		}
+	}
 }
 
 // ReflectionWorkflow gathers observations until they go quiet, then has a
@@ -320,7 +493,10 @@ func ReflectionWorkflow(ctx workflow.Context, in ReflectionInput) (Report, error
 		return Report{Kind: KindReflection, Skipped: true}, nil
 	}
 
-	report, err := reflectOnce(ctx, pending, in.MaxSteps)
+	report, escalation, err := reflectOnce(ctx, pending, in.MaxSteps, in.Escalate)
+	if err == nil && escalation.Escalate {
+		report.Started = escalate(ctx, in, escalation)
+	}
 	if err != nil {
 		// Keep the cool-down below, so a broken model is not retried at once.
 		workflow.GetLogger(ctx).Warn("reflection failed", "error", err)
@@ -339,10 +515,35 @@ func ReflectionWorkflow(ctx workflow.Context, in ReflectionInput) (Report, error
 	return report, nil
 }
 
-func reflectOnce(ctx workflow.Context, obs []Observation, maxSteps int) (Report, error) {
+// escalate starts an RCA for the problem the reflection picked. The RCA runs
+// on after this workflow ends; one that is already open is left alone.
+func escalate(ctx workflow.Context, in ReflectionInput, e Escalation) string {
+	id := "rca-auto-" + slug(e.Namespace, e.Object)
+	cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		WorkflowID:               id,
+		TaskQueue:                LeaderQueue,
+		ParentClosePolicy:        enumspb.PARENT_CLOSE_POLICY_ABANDON,
+		WorkflowExecutionTimeout: 2 * time.Hour,
+	})
+	child := workflow.ExecuteChildWorkflow(cctx, RCAWorkflow, RCARequest{
+		Subject: e.Subject, Namespace: e.Namespace, MaxSteps: in.MaxSteps, Watch: true, Every: in.Every, For: in.For,
+	})
+	if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+		if temporal.IsWorkflowExecutionAlreadyStartedError(err) {
+			workflow.GetLogger(ctx).Info("already investigating", "workflow", id)
+		} else {
+			workflow.GetLogger(ctx).Warn("RCA not started", "workflow", id, "error", err)
+		}
+		return ""
+	}
+	return id
+}
+
+func reflectOnce(ctx workflow.Context, obs []Observation, maxSteps int, mayEscalate bool) (Report, Escalation, error) {
+	var e Escalation
 	a, err := startAgent(ctx, KindReflection)
 	if err != nil {
-		return Report{}, err
+		return Report{}, e, err
 	}
 	defer a.stop(ctx)
 	var b strings.Builder
@@ -352,10 +553,21 @@ func reflectOnce(ctx workflow.Context, obs []Observation, maxSteps int) (Report,
 	}
 	text, err := a.investigate(ctx, systems[KindReflection], []Turn{{Role: "user", Text: b.String()}}, maxSteps)
 	if err != nil {
-		return Report{}, err
+		return Report{}, e, err
 	}
 	remember(ctx, KindReflection, "cluster", text)
-	return Report{Kind: KindReflection, Agent: a.name, Text: text, Steps: a.steps}, nil
+	if mayEscalate {
+		prompt := b.String() + "\nYour reflection:\n" + text + "\n\nDecide whether one problem needs a root cause analysis now. " +
+			"Escalate only a problem that is still breaking something, never start-up noise that has passed."
+		if err := a.decide(ctx, systems[KindReflection], DecideEscalate, prompt, &e); err != nil {
+			workflow.GetLogger(ctx).Warn("no escalation decision", "error", err)
+			e = Escalation{}
+		}
+		if e.Subject == "" || e.Object == "" {
+			e.Escalate = false
+		}
+	}
+	return Report{Kind: KindReflection, Agent: a.name, Text: text, Steps: a.steps}, e, nil
 }
 
 // ReasoningWorkflow is the routine pass. It starts a sub-agent only when the
