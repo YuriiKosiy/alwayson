@@ -38,6 +38,11 @@ type Options struct {
 	WatchEvery        time.Duration
 	WatchFor          time.Duration
 
+	MatrixURL        string
+	MatrixServerName string
+	MatrixTokenFile  string
+	MatrixOperator   string
+
 	Log zerolog.Logger
 }
 
@@ -57,6 +62,10 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&o.Escalate, "observe-escalate", true, "let a reflection start an RCA for a problem that is still breaking something")
 	fs.DurationVar(&o.WatchEvery, "watch-every", defaultWatchEvery, "time between two checks of a watch")
 	fs.DurationVar(&o.WatchFor, "watch-for", defaultWatchFor, "longest a watch runs")
+	fs.StringVar(&o.MatrixURL, "matrix-url", "", "Matrix server the leader is the application service of; set it to have a room per job")
+	fs.StringVar(&o.MatrixServerName, "matrix-server-name", "", "the Matrix server name in user and room ids")
+	fs.StringVar(&o.MatrixTokenFile, "matrix-token-file", "", "file with the application service's as_token")
+	fs.StringVar(&o.MatrixOperator, "matrix-operator", "operator", "user who is invited to every room and may write to jobs")
 	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model calls one spot task may make")
 }
 

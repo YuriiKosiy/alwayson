@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"github.com/triageagent-dev/alwayson/internal/matrix"
 	"os"
 	"os/exec"
 	"strings"
@@ -37,6 +38,7 @@ type LeaderActivities struct {
 	o      Options
 	deps   LeaderDeps
 	client client.Client
+	matrix *matrix.Client // nil: no messenger
 }
 
 // Awareness is what the leader decides on: the observations, what x-ray
@@ -220,7 +222,11 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		w.RegisterWorkflow(ReflectionWorkflow)
 		w.RegisterWorkflow(ReasoningWorkflow)
 		w.RegisterWorkflow(WatchWorkflow)
-		w.RegisterActivity(&LeaderActivities{o: o, deps: deps, client: c})
+		messenger, err := newMatrix(o)
+		if err != nil {
+			o.Log.Error().Err(err).Str("component", "matrix").Msg("messenger off")
+		}
+		w.RegisterActivity(&LeaderActivities{o: o, deps: deps, client: c, matrix: messenger})
 		if err := w.Start(); err != nil {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("leader worker not started")
 			return
@@ -231,6 +237,9 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 			o.Log.Warn().Err(err).Str("component", "durable").Msg("reasoning schedule not set")
 		}
 		o.Log.Info().Str("component", "durable").Str("temporal", o.Address).Dur("reasoningInterval", o.ReasoningInterval).Msg("leader started")
+		if messenger != nil {
+			go l.listen(ctx, c, messenger)
+		}
 		l.feed(ctx, c)
 	}()
 	return l

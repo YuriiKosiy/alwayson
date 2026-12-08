@@ -33,6 +33,12 @@ curl -X POST localhost:8090/api/durable/reason -H 'Content-Type: application/jso
 
 Everything is read-only, so no workflow has an approval step.
 
+With `--matrix-url` each investigation has a Matrix room, and there is a team
+room for reflections and decisions. The leader is the application service: it
+posts for itself and for the spots (which hold no Matrix credential), and passes
+what the operator writes on to the running spot. In a watch, a message asks for
+a check now and `stop` ends it; in the team room, a message starts an RCA.
+
 ## Requirements
 
 - Go 1.27 or later

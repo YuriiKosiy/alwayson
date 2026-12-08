@@ -62,6 +62,7 @@ type SpotResult struct {
 type Progress struct {
 	Note       string
 	Hypothesis bool
+	Say        bool // the spot's own words, to be posted in the job's room
 }
 
 // Escalation is the leader's decision about starting an RCA.
@@ -116,6 +117,7 @@ type RCARequest struct {
 	Model     string
 	MaxSteps  int
 	Watch     bool          // keep watching after the report
+	Room      string        // set by the workflow: the job's room
 	Every     time.Duration // time between checks
 	For       time.Duration // give up watching after this long
 }
@@ -125,6 +127,7 @@ type WatchInput struct {
 	Subject   string
 	Namespace string
 	Report    string // what the RCA found
+	Room      string
 	Model     string
 	Every     time.Duration
 	For       time.Duration

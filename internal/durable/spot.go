@@ -22,6 +22,7 @@ const spotSystem = "You are a spot: a worker of alwayson, a read-only Kubernetes
 	"Use your tools to look at the cluster and at x-ray memory; never guess a fact you can read. " +
 	"You cannot change anything. Report milestones to your leader with report_progress as you go. " +
 	"Answer in plain, short text: what is wrong, the evidence, and what a person should do next. " +
+	"A person may write to you while you work: take it into account and answer them with report_progress. " +
 	"Say so when you do not know. "
 
 var tasks = map[string]string{
@@ -120,7 +121,7 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 			if a.Hypothesis {
 				st.Hypothesis = a.Note
 			}
-			tell(Progress{Note: a.Note, Hypothesis: a.Hypothesis})
+			tell(Progress{Note: a.Note, Hypothesis: a.Hypothesis, Say: true})
 			return map[string]any{"ok": true}, nil
 		})
 	if err != nil {
@@ -148,6 +149,18 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		})})
 	}
 
+	// Messages the leader passed on. Kept, so every later call sees them.
+	var written []string
+	messages := workflow.GetSignalChannel(ctx, SignalMessage)
+	inbox := func() []string {
+		for {
+			var m Message
+			if !messages.ReceiveAsync(&m) {
+				return written
+			}
+			written = append(written, fmt.Sprintf("Message from %s: %s", m.From, m.Text))
+		}
+	}
 	limit := in.MaxCalls
 	if limit <= 0 {
 		limit = defaultMaxSteps
@@ -156,6 +169,7 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		name: "spot", instruction: spotSystem + tasks[in.Kind] + fmt.Sprintf(" You have at most %d steps: answer as soon as you know.", limit), model: in.Model, goal: in.Goal,
 		tools: tools, toolsets: toolsets, maxCalls: in.MaxCalls, progress: note,
 		guard: func(t string, args map[string]any) error { return h.guard(from[t], args) },
+		inbox: inbox,
 	}.run(ctx)
 	if err != nil {
 		st.State = "failed"

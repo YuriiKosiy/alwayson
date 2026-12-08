@@ -37,6 +37,8 @@ type spot struct {
 	name  string
 	tasks int
 	steps []Step
+	room  string    // the job's room, empty without a messenger
+	inbox []Message // written while no task was running
 }
 
 func leaderCtx(ctx workflow.Context) workflow.Context {
@@ -103,13 +105,22 @@ func (a *spot) wake(ctx workflow.Context) {
 func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)) (SpotResult, error) {
 	a.tasks++
 	var res SpotResult
+	id := fmt.Sprintf("%s-%d", a.name, a.tasks)
+	messages := workflow.GetSignalChannel(ctx, SignalMessage)
+	for _, m := range a.inbox {
+		in.Goal += fmt.Sprintf("\nMessage from %s: %s", m.From, m.Text)
+	}
+	a.inbox = nil
 	child := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
-		WorkflowID: fmt.Sprintf("%s-%d", a.name, a.tasks),
+		WorkflowID: id,
 		TaskQueue:  a.name,
 	}), SpotWorkflowName, in)
 	progress := workflow.GetSignalChannel(ctx, SignalProgress)
 	take := func(p Progress) {
 		a.steps = append(a.steps, Step{Do: p.Note})
+		if p.Say {
+			post(ctx, a.room, spotUser(a.name), p.Note)
+		}
 		if onProgress != nil {
 			onProgress(p)
 		}
@@ -125,6 +136,13 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 			c.Receive(ctx, &p)
 			take(p)
 			wakes = 0
+		})
+		sel.AddReceive(messages, func(c workflow.ReceiveChannel, _ bool) {
+			var m Message
+			c.Receive(ctx, &m)
+			if err := workflow.SignalExternalWorkflow(ctx, id, "", SignalMessage, m).Get(ctx, nil); err != nil {
+				a.inbox = append(a.inbox, m) // for the next task
+			}
 		})
 		sel.AddFuture(workflow.NewTimer(tctx, quietSpot), func(workflow.Future) { quiet = true })
 		sel.Select(ctx)
@@ -244,6 +262,9 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		return fail(err)
 	}
 	agent_, st.Agent = a, a.name
+	req.Room = openRoom(ctx, jobRoomPrefix+workflow.GetInfo(ctx).WorkflowExecution.ID, "RCA: "+req.Subject)
+	a.room = req.Room
+	post(ctx, req.Room, leaderUser, fmt.Sprintf("Investigate: %s (namespace %s). %s, it is yours.", req.Subject, orAll(req.Namespace), a.name))
 	stopped := false
 	stop := func() {
 		if !stopped {
@@ -269,6 +290,7 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		st.Hypothesis = truncate(text, 400)
 	}
 	st.Report, done = text, true
+	post(ctx, req.Room, spotUser(a.name), text)
 	remember(ctx, KindRCA, req.Subject, text)
 	stop() // free the worker before the long wait
 	report := Report{Kind: KindRCA, Agent: a.name, Text: text, Steps: a.steps}
@@ -278,10 +300,28 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		id := "watch-" + workflow.GetInfo(ctx).WorkflowExecution.ID
 		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: id, TaskQueue: LeaderQueue})
 		st.State, st.Watch, report.Started = "watching", id, id
+		post(ctx, req.Room, leaderUser, "I will keep watching it. Write here to ask for a check now, or write stop.")
+		watch := workflow.ExecuteChildWorkflow(cctx, WatchWorkflow, WatchInput{
+			Subject: req.Subject, Namespace: req.Namespace, Report: text, Room: req.Room, Model: req.Model, Every: req.Every, For: req.For, MaxSteps: req.MaxSteps,
+		})
+		messages := workflow.GetSignalChannel(ctx, SignalMessage)
+		for !watch.IsReady() {
+			sel := workflow.NewSelector(ctx)
+			sel.AddFuture(watch, func(workflow.Future) {})
+			sel.AddReceive(messages, func(c workflow.ReceiveChannel, _ bool) {
+				var m Message
+				c.Receive(ctx, &m)
+				if err := workflow.SignalExternalWorkflow(ctx, id, "", SignalMessage, m).Get(ctx, nil); err != nil {
+					workflow.GetLogger(ctx).Warn("message not passed to the watch", "error", err)
+				}
+			})
+			sel.Select(ctx)
+			if ctx.Err() != nil {
+				return report, ctx.Err()
+			}
+		}
 		var watched Report
-		if err := workflow.ExecuteChildWorkflow(cctx, WatchWorkflow, WatchInput{
-			Subject: req.Subject, Namespace: req.Namespace, Report: text, Model: req.Model, Every: req.Every, For: req.For, MaxSteps: req.MaxSteps,
-		}).Get(ctx, &watched); err != nil {
+		if err := watch.Get(ctx, &watched); err != nil {
 			workflow.GetLogger(ctx).Warn("watch failed", "error", err)
 		}
 	}
@@ -317,6 +357,7 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 	control := workflow.GetSignalChannel(ctx, SignalWatch)
 	deadline := workflow.Now(ctx).Add(length)
 	var a *spot
+	var asked []Message
 	defer func() {
 		if a != nil {
 			a.stop(ctx)
@@ -325,7 +366,7 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 
 	outcome := "stopped"
 	for {
-		stop, err := waitForCheck(ctx, control, &every, deadline)
+		stop, err := waitForCheck(ctx, control, &every, deadline, &asked)
 		if err != nil {
 			return Report{}, err
 		}
@@ -337,10 +378,11 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 			if a, err = startSpot(ctx, KindWatch); err != nil {
 				return Report{}, err
 			}
-			st.Agent = a.name
+			st.Agent, a.room = a.name, in.Room
 		} else {
 			a.wake(ctx)
 		}
+		a.inbox, asked = append(a.inbox, asked...), nil
 		v, err := a.run(ctx, SpotInput{Kind: KindWatch, Model: in.Model, MaxCalls: in.MaxSteps,
 			Goal: fmt.Sprintf("Problem: %s\nNamespace: %s\nEarlier report:\n%s\n\nCheck whether it is still there.",
 				in.Subject, orAll(in.Namespace), truncate(in.Report, 3000))}, nil)
@@ -348,6 +390,7 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 			return Report{}, err
 		}
 		st.Checks = append(st.Checks, v.Summary)
+		post(ctx, in.Room, spotUser(a.name), v.Summary)
 		if v.Resolved {
 			outcome = "resolved"
 			break
@@ -364,13 +407,15 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 	if n := len(st.Checks); n > 0 {
 		text += ". " + st.Checks[n-1]
 	}
+	post(ctx, in.Room, leaderUser, text)
 	remember(ctx, KindWatch, in.Subject, text)
 	return Report{Kind: KindWatch, Text: text}, nil
 }
 
 // waitForCheck waits until the next check is due. A signal can move it or end
 // the watch.
-func waitForCheck(ctx workflow.Context, control workflow.ReceiveChannel, every *time.Duration, deadline time.Time) (stop bool, err error) {
+func waitForCheck(ctx workflow.Context, control workflow.ReceiveChannel, every *time.Duration, deadline time.Time, asked *[]Message) (stop bool, err error) {
+	messages := workflow.GetSignalChannel(ctx, SignalMessage)
 	next := workflow.Now(ctx).Add(*every)
 	for {
 		until := next
@@ -392,6 +437,16 @@ func waitForCheck(ctx workflow.Context, control workflow.ReceiveChannel, every *
 				*every = max(m.Every, minWatchEvery)
 				next = workflow.Now(ctx).Add(*every)
 			}
+		})
+		sel.AddReceive(messages, func(c workflow.ReceiveChannel, _ bool) {
+			var m Message
+			c.Receive(ctx, &m)
+			if strings.EqualFold(strings.TrimSpace(m.Text), "stop") {
+				stop = true
+				return
+			}
+			*asked = append(*asked, m)
+			due = true // a person asked: check now
 		})
 		sel.AddFuture(workflow.NewTimer(tctx, wait), func(workflow.Future) { due = true })
 		sel.Select(ctx)
@@ -510,6 +565,8 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 		return Report{}, err
 	}
 	remember(ctx, KindReflection, "cluster", res.Text)
+	team := openRoom(ctx, teamRoom, "alwayson team")
+	post(ctx, team, spotUser(a.name), res.Text)
 	report := Report{Kind: KindReflection, Agent: a.name, Text: res.Text, Steps: a.steps}
 	e, err := decide(ctx, in.Model, situation+"\nYour reflection spot found:\n"+truncate(res.Text, 6000))
 	if err != nil {
@@ -517,6 +574,12 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 	}
 	if e.Escalate && in.Escalate {
 		report.Started = escalate(ctx, in, e)
+	}
+	switch {
+	case report.Started != "":
+		post(ctx, team, leaderUser, "Decision: investigate. "+e.Reason+" ("+report.Started+")")
+	default:
+		post(ctx, team, leaderUser, "Decision: nothing new to start. "+e.Reason)
 	}
 	return report, nil
 }
@@ -542,6 +605,7 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 	}
 	text := res.Text
 	remember(ctx, KindReasoning, "cluster", text)
+	post(ctx, openRoom(ctx, teamRoom, "alwayson team"), spotUser(a.name), text)
 	return Report{Kind: KindReasoning, Agent: a.name, Text: text, Steps: a.steps}, nil
 }
 

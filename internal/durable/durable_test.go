@@ -303,3 +303,87 @@ func TestKubeGuardTakesNoArgumentsAndRefusesAnotherContext(t *testing.T) {
 	require.NoError(t, h.guard("k8s", map[string]any{"context": "own"}))
 	require.Error(t, h.guard("k8s", map[string]any{"context": "other"}))
 }
+
+// talk asks for a tool until it has been written to, then answers with what it
+// was told.
+type talk struct{ calls int }
+
+func (s *talk) Name() string { return fake }
+
+func (s *talk) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	s.calls++
+	return func(yield func(*model.LLMResponse, error) bool) {
+		for _, c := range req.Contents {
+			for _, p := range c.Parts {
+				if strings.HasPrefix(p.Text, "Message from operator: ") {
+					yield(text("heard: "+strings.TrimPrefix(p.Text, "Message from operator: ")), nil)
+					return
+				}
+			}
+		}
+		yield(call("report_progress", map[string]any{"note": "still looking"}), nil)
+	}
+}
+
+func TestWhatIsWrittenInTheRoomReachesTheSpot(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	e := s.NewTestWorkflowEnvironment()
+	llm := &talk{}
+	acts, err := googleadk.NewActivities(googleadk.Config{
+		Models: map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
+	})
+	require.NoError(t, err)
+	acts.Register(e)
+	e.RegisterActivity(&LeaderActivities{})
+	e.RegisterWorkflowWithOptions((&spotHost{}).Run, workflow.RegisterOptions{Name: SpotWorkflowName})
+	spawns(e)
+	remembers(e)
+	e.OnActivity(leaderActs.OpenRoom, mock.Anything, mock.Anything, mock.Anything).Return("!room", nil)
+	var posts []string
+	e.OnActivity(leaderActs.Post, mock.Anything, "!room", mock.Anything, mock.Anything).Return(
+		func(_ context.Context, _, speaker, said string) error {
+			who := "leader"
+			if speaker != leaderUser {
+				who = "spot"
+			}
+			posts = append(posts, who+": "+said)
+			// The first thing the spot says is answered by a person.
+			if said == "still looking" && len(posts) < 3 {
+				e.SignalWorkflow(SignalMessage, Message{From: "operator", Text: "look at the registry"})
+			}
+			return nil
+		})
+
+	e.ExecuteWorkflow(RCAWorkflow, RCARequest{Subject: "x", Model: fake, MaxSteps: 30})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Equal(t, "heard: look at the registry", r.Text)
+	require.Contains(t, posts[0], "leader: Investigate: x")
+	require.Contains(t, posts, "spot: still looking")
+	require.Contains(t, posts, "spot: heard: look at the registry")
+}
+
+func TestAMessageStopsAWatchOrAsksForACheckNow(t *testing.T) {
+	e := env(t, call("report_verdict", map[string]any{"resolved": false, "summary": "still"}), text("a"))
+	e.OnActivity(leaderActs.Spawn, mock.Anything, mock.Anything).Return(nil)
+	e.OnActivity(leaderActs.Remove, mock.Anything, mock.Anything).Return(nil)
+	remembers(e)
+	var checked []time.Time
+	start := e.Now()
+	e.OnActivity(leaderActs.Post, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalMessage, Message{From: "operator", Text: "check now"}) }, time.Minute)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalMessage, Message{From: "operator", Text: "stop"}) }, 3*time.Minute)
+	e.OnActivity(leaderActs.Suspend, mock.Anything, mock.Anything).Return(
+		func(context.Context, string) error { checked = append(checked, e.Now()); return nil })
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Model: fake, Every: time.Hour, For: 5 * time.Hour})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "stopped")
+	require.Len(t, checked, 1)
+	require.Less(t, checked[0].Sub(start), 5*time.Minute, "the check did not wait the hour")
+}
