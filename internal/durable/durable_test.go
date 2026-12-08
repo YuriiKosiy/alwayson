@@ -3,6 +3,7 @@ package durable
 import (
 	"context"
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,8 +15,10 @@ import (
 	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 )
 
@@ -49,7 +52,7 @@ func env(t *testing.T, responses ...*model.LLMResponse) *testsuite.TestWorkflowE
 	require.NoError(t, err)
 	acts.Register(e)
 	e.RegisterActivity(&LeaderActivities{})
-	host := &spotHost{servers: []string{"k8s", "gh"}, allow: map[string][]string{"k8s": {"events_*"}}, owners: []string{"mine"}}
+	host := &spotHost{servers: []string{"k8s", "gh"}, allow: map[string][]string{"k8s": {"events_*"}}, owners: []string{"mine"}, kubeContext: "own"}
 	e.RegisterWorkflowWithOptions(host.Run, workflow.RegisterOptions{Name: SpotWorkflowName})
 	e.RegisterWorkflow(RCAWorkflow)
 	return e
@@ -247,4 +250,56 @@ func TestToolSchemasBuild(t *testing.T) {
 	require.Len(t, (&Leader{}).Tools(nil).Specs(), 4)
 	_, err := (&Leader{}).Tools(nil).Call(context.Background(), "start_rca", map[string]any{"subject": "x"})
 	require.ErrorIs(t, err, ErrNotReady)
+}
+
+type seen struct {
+	reqs []*model.LLMRequest
+}
+
+func (s *seen) Name() string { return fake }
+
+// GenerateContent always asks for a tool unless calling is switched off.
+func (s *seen) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	s.reqs = append(s.reqs, req)
+	return func(yield func(*model.LLMResponse, error) bool) {
+		c := req.Config.ToolConfig
+		if c != nil && c.FunctionCallingConfig != nil && c.FunctionCallingConfig.Mode == genai.FunctionCallingConfigModeNone {
+			yield(text("what I know"), nil)
+			return
+		}
+		yield(call("events_list", nil), nil)
+	}
+}
+
+func TestSpotAnswersOnItsLastStep(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	e := s.NewTestWorkflowEnvironment()
+	llm := &seen{}
+	acts, err := googleadk.NewActivities(googleadk.Config{
+		Models: map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
+	})
+	require.NoError(t, err)
+	acts.Register(e)
+	events, err := functiontool.New(functiontool.Config{Name: "events_list", Description: "list"},
+		func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{}, nil })
+	require.NoError(t, err)
+	wf := func(ctx workflow.Context) (string, error) {
+		return adkAgent{name: "spot", instruction: "x", model: fake, goal: "x", tools: []tool.Tool{events}, maxCalls: 3}.run(ctx)
+	}
+	e.RegisterWorkflow(wf)
+
+	e.ExecuteWorkflow(wf)
+
+	require.NoError(t, e.GetWorkflowError())
+	var answer string
+	require.NoError(t, e.GetWorkflowResult(&answer))
+	require.Equal(t, "what I know", answer)
+	require.Len(t, llm.reqs, 3)
+}
+
+func TestKubeGuardTakesNoArgumentsAndRefusesAnotherContext(t *testing.T) {
+	h := &spotHost{kubeContext: "own"}
+	require.NoError(t, h.guard("k8s", nil))
+	require.NoError(t, h.guard("k8s", map[string]any{"context": "own"}))
+	require.Error(t, h.guard("k8s", map[string]any{"context": "other"}))
 }

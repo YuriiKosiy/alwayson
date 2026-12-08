@@ -3,7 +3,6 @@ package durable
 import (
 	"context"
 	"fmt"
-	"maps"
 	"strings"
 
 	"go.temporal.io/googleadk"
@@ -61,11 +60,10 @@ func (h *spotHost) guard(server string, args map[string]any) error {
 	case "gh", "github":
 		return mcpserver.CheckGitHubOwner(args, h.owners)
 	case "k8s", "kubernetes", "kube":
-		pinned, err := mcpserver.PinKubeContext(args, h.kubeContext)
-		if err != nil {
-			return err
-		}
-		maps.Copy(args, pinned)
+		// Refuse another context. Nothing is filled in: args may be nil, and a
+		// spot's kubeconfig has only its own context.
+		_, err := mcpserver.PinKubeContext(args, h.kubeContext)
+		return err
 	}
 	return nil
 }
@@ -114,9 +112,11 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		tell(Progress{Note: s})
 	}
 
+	var findings []string
 	progress, err := functiontool.New(functiontool.Config{Name: "report_progress", Description: "Tell your leader a milestone."},
 		func(_ agent.Context, a progressArgs) (map[string]any, error) {
 			st.Steps = append(st.Steps, Step{Do: a.Note})
+			findings = append(findings, a.Note)
 			if a.Hypothesis {
 				st.Hypothesis = a.Note
 			}
@@ -148,14 +148,21 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		})})
 	}
 
+	limit := in.MaxCalls
+	if limit <= 0 {
+		limit = defaultMaxSteps
+	}
 	text, err := adkAgent{
-		name: "spot", instruction: spotSystem + tasks[in.Kind], model: in.Model, goal: in.Goal,
+		name: "spot", instruction: spotSystem + tasks[in.Kind] + fmt.Sprintf(" You have at most %d steps: answer as soon as you know.", limit), model: in.Model, goal: in.Goal,
 		tools: tools, toolsets: toolsets, maxCalls: in.MaxCalls, progress: note,
 		guard: func(t string, args map[string]any) error { return h.guard(from[t], args) },
 	}.run(ctx)
 	if err != nil {
 		st.State = "failed"
 		return res, err
+	}
+	if text == "" || text == stoppedAtLimit {
+		text = "No final answer within the step limit. Findings so far: " + strings.Join(findings, " ")
 	}
 	res.Text = text
 	if res.Summary == "" {

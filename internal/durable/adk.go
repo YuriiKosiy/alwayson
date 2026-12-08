@@ -17,6 +17,11 @@ import (
 	"google.golang.org/genai"
 )
 
+const lastStep = "This is your last step. Answer now from what you have; call no tool."
+
+// stoppedAtLimit stands in for an answer the model never gave.
+const stoppedAtLimit = "Stopped at the step limit."
+
 const (
 	defaultMaxSteps = 12
 	maxToolResult   = 6000 // bytes of one tool result the model is given
@@ -72,16 +77,24 @@ func (a adkAgent) run(ctx workflow.Context) (string, error) {
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 			calls++
 			a.progress(fmt.Sprintf("model call %d", calls))
-			if calls == a.maxCalls && req.Config != nil {
-				req.Config.Tools = nil // the last call must answer
+			if calls == a.maxCalls {
+				// The last call must answer: calling is switched off, the tool
+				// declarations stay for the history that names them.
+				if req.Config == nil {
+					req.Config = &genai.GenerateContentConfig{}
+				}
+				req.Config.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}}
+				req.Contents = append(req.Contents, genai.NewContentFromText(lastStep, genai.RoleUser))
 			}
 			if calls > a.maxCalls {
-				return &model.LLMResponse{Content: genai.NewContentFromText("Stopped at the step limit.", genai.RoleModel)}, nil
+				return &model.LLMResponse{Content: genai.NewContentFromText(stoppedAtLimit, genai.RoleModel)}, nil
 			}
 			return nil, nil
 		}},
 		AfterToolCallbacks: []llmagent.AfterToolCallback{func(_ agent.Context, t tool.Tool, _, result map[string]any, err error) (map[string]any, error) {
-			a.progress("tool " + t.Name())
+			if t.Name() != "report_progress" { // it tells the leader itself
+				a.progress("tool " + t.Name())
+			}
 			if s := toJSON(result); err == nil && len(s) > maxToolResult {
 				return map[string]any{"truncated": true, "text": truncate(s, maxToolResult)}, nil
 			}
