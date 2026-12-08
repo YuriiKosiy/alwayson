@@ -36,12 +36,19 @@ func newMatrix(o Options) (*matrix.Client, error) {
 	if o.MatrixURL == "" {
 		return nil, nil
 	}
-	token, err := os.ReadFile(o.MatrixTokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("--matrix-token-file: %w", err)
+	// A spot has no token: it sends a placeholder the egress gateway replaces.
+	token := []byte(os.Getenv("MATRIX_TOKEN"))
+	if o.MatrixTokenFile != "" {
+		var err error
+		if token, err = os.ReadFile(o.MatrixTokenFile); err != nil {
+			return nil, fmt.Errorf("--matrix-token-file: %w", err)
+		}
 	}
 	return &matrix.Client{Base: o.MatrixURL, ServerName: o.MatrixServerName, Token: strings.TrimSpace(string(token))}, nil
 }
+
+// NewSpotMatrix is the Matrix client of a spot, from the same flags.
+func NewSpotMatrix(o Options) (*matrix.Client, error) { return newMatrix(o) }
 
 // OpenRoom returns the room with this alias, making it with the operator
 // invited. Without a messenger it returns an empty id.
@@ -198,8 +205,12 @@ func (l *Leader) deliver(ctx context.Context, c client.Client, m *matrix.Client,
 			return reply("I could not start that: " + err.Error())
 		}
 		return reply("Working on it as " + id + "; it has its own room.")
-	case strings.HasPrefix(alias, jobRoomPrefix):
-		id := strings.TrimPrefix(alias, jobRoomPrefix)
+	case alias == reflectionRoom || alias == reviewRoom:
+		return nil // the spot there reads it itself
+	case strings.HasPrefix(alias, busRoomPrefix), strings.HasPrefix(alias, jobRoomPrefix):
+		// The spot reads the room itself; the job is told too, for "stop" and
+		// for a watch that should check now.
+		id := strings.TrimPrefix(strings.TrimPrefix(alias, busRoomPrefix), jobRoomPrefix)
 		err := c.SignalWorkflow(ctx, id, "", SignalMessage, Message{From: from, Text: msg.Body})
 		var gone *serviceerror.NotFound
 		if errors.As(err, &gone) {

@@ -46,7 +46,9 @@ const (
 // SpotInput is one task for a spot.
 type SpotInput struct {
 	Kind     string
-	Goal     string
+	Goal     string // used only when the room cannot be read
+	Room     string // where the leader wrote the task
+	Request  string // the id of that message
 	Model    string
 	MaxCalls int
 }

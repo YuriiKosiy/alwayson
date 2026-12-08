@@ -23,6 +23,7 @@ const (
 	changeCheck         = "watch-checks-the-cluster"
 	changeWatchGoesOn   = "watch-goes-on-after-a-failed-check"
 	changeSayLoopFailed = "loops-say-why-they-failed"
+	changeTalk          = "spots-talk-in-rooms"
 )
 
 // maxFailedChecks ends a watch that cannot look any more.
@@ -50,11 +51,12 @@ var leaderActs *LeaderActivities
 
 // spot is one AX Task made for one job, with a task queue of its own.
 type spot struct {
-	name  string
-	tasks int
-	steps []Step
-	room  string    // the job's room, empty without a messenger
-	inbox []Message // written while no task was running
+	talked bool // the last task was given and answered in the room
+	name   string
+	tasks  int
+	steps  []Step
+	room   string    // the job's room, empty without a messenger
+	inbox  []Message // written while no task was running
 }
 
 func leaderCtx(ctx workflow.Context) workflow.Context {
@@ -127,6 +129,15 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 		in.Goal += fmt.Sprintf("\nMessage from %s: %s", m.From, m.Text)
 	}
 	a.inbox = nil
+	a.talked = false
+	if a.room != "" && workflow.GetVersion(ctx, changeTalk, workflow.DefaultVersion, 1) == 1 {
+		var request string
+		if err := workflow.ExecuteActivity(chatCtx(ctx), leaderActs.Ask, a.room, in.Goal).Get(ctx, &request); err != nil {
+			workflow.GetLogger(ctx).Warn("task not written to the room", "error", err)
+		} else if request != "" {
+			in.Room, in.Request, a.talked = a.room, request, true
+		}
+	}
 	child := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
 		WorkflowID: id,
 		TaskQueue:  a.name,
@@ -134,7 +145,7 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 	progress := workflow.GetSignalChannel(ctx, SignalProgress)
 	take := func(p Progress) {
 		a.steps = append(a.steps, Step{Do: p.Note})
-		if p.Say {
+		if p.Say && !a.talked { // a spot that talks has written it itself
 			post(ctx, a.room, spotUser(a.name), p.Note)
 		}
 		if onProgress != nil {
@@ -156,6 +167,9 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 		sel.AddReceive(messages, func(c workflow.ReceiveChannel, _ bool) {
 			var m Message
 			c.Receive(ctx, &m)
+			if a.talked {
+				return // the spot reads the room itself
+			}
 			// Waits for a child that is still starting, where a signal by id is refused.
 			if err := child.SignalChildWorkflow(ctx, SignalMessage, m).Get(ctx, nil); err != nil {
 				a.inbox = append(a.inbox, m) // for the next task
@@ -181,7 +195,20 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 		}
 		take(p)
 	}
-	return res, child.Get(ctx, &res)
+	if err := child.Get(ctx, &res); err != nil {
+		return res, err
+	}
+	if a.talked && res.Text == "" {
+		var answer string
+		if err := workflow.ExecuteActivity(chatCtx(ctx), leaderActs.Answer, a.room, in.Request).Get(ctx, &answer); err != nil {
+			return res, fmt.Errorf("answer of %s: %w", a.name, err)
+		}
+		res.Text = answer
+		if res.Summary == "" {
+			res.Summary = answer
+		}
+	}
+	return res, nil
 }
 
 // decide is the leader's own ADK agent.
@@ -283,7 +310,7 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		return fail(err)
 	}
 	agent_, st.Agent = a, a.name
-	req.Room = openRoom(ctx, jobRoomPrefix+workflow.GetInfo(ctx).WorkflowExecution.ID, "RCA: "+req.Subject)
+	req.Room = openRoom(ctx, busRoomPrefix+workflow.GetInfo(ctx).WorkflowExecution.ID, "RCA: "+req.Subject)
 	a.room = req.Room
 	post(ctx, req.Room, leaderUser, fmt.Sprintf("Investigate: %s (namespace %s). %s, it is yours.", req.Subject, orAll(req.Namespace), a.name))
 	stopped := false
@@ -311,7 +338,11 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		st.Hypothesis = truncate(text, 400)
 	}
 	st.Report, done = text, true
-	post(ctx, req.Room, spotUser(a.name), text)
+	if a.talked {
+		tellTeam(ctx, "Result of "+workflow.GetInfo(ctx).WorkflowExecution.ID+": "+truncate(text, 1500))
+	} else {
+		post(ctx, req.Room, spotUser(a.name), text)
+	}
 	remember(ctx, KindRCA, req.Subject, text)
 	stop() // free the worker before the long wait
 	report := Report{Kind: KindRCA, Agent: a.name, Text: text, Steps: a.steps}
@@ -458,7 +489,9 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 			}
 		}
 		st.Checks = append(st.Checks, v.Summary)
-		post(ctx, in.Room, spotUser(a.name), v.Summary)
+		if !a.talked {
+			post(ctx, in.Room, spotUser(a.name), v.Summary)
+		}
 		if v.Resolved {
 			outcome = "resolved"
 			break
@@ -628,6 +661,9 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 	if err != nil {
 		return Report{}, err
 	}
+	if workflow.GetVersion(ctx, changeTalk, workflow.DefaultVersion, 1) == 1 {
+		a.room = openRoom(ctx, reflectionRoom, "Reflection spot")
+	}
 	res, err := a.run(ctx, SpotInput{Kind: KindReflection, Model: in.Model, MaxCalls: in.MaxSteps, Goal: situation}, nil)
 	a.stop(ctx) // free the worker before anything else is started
 	if err != nil {
@@ -635,7 +671,11 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 	}
 	remember(ctx, KindReflection, "cluster", res.Text)
 	team := openRoom(ctx, teamRoom, "alwayson team")
-	post(ctx, team, spotUser(a.name), res.Text)
+	if a.talked {
+		post(ctx, team, leaderUser, "Reflection: "+truncate(res.Text, 1500))
+	} else {
+		post(ctx, team, spotUser(a.name), res.Text)
+	}
 	report := Report{Kind: KindReflection, Agent: a.name, Text: res.Text, Steps: a.steps}
 	e, err := decide(ctx, in.Model, situation+"\nYour reflection spot found:\n"+truncate(res.Text, 6000))
 	if err != nil {
@@ -651,6 +691,11 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 		post(ctx, team, leaderUser, "Decision: nothing new to start. "+e.Reason)
 	}
 	return report, nil
+}
+
+// tellTeam is the leader speaking to people.
+func tellTeam(ctx workflow.Context, text string) {
+	post(ctx, openRoom(ctx, teamRoom, "alwayson team"), leaderUser, text)
 }
 
 // sayFailed tells the team room about a loop nobody is waiting on.
@@ -675,6 +720,9 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 		return Report{}, err
 	}
 	defer a.stop(ctx)
+	if workflow.GetVersion(ctx, changeTalk, workflow.DefaultVersion, 1) == 1 {
+		a.room = openRoom(ctx, reviewRoom, "Review spot")
+	}
 	res, err := a.run(ctx, SpotInput{Kind: KindReasoning, Model: in.Model, MaxCalls: in.MaxSteps, Goal: "Current state:\n" + snapshot}, nil)
 	if err != nil {
 		sayFailed(ctx, "The routine review failed", err)
@@ -682,7 +730,11 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 	}
 	text := res.Text
 	remember(ctx, KindReasoning, "cluster", text)
-	post(ctx, openRoom(ctx, teamRoom, "alwayson team"), spotUser(a.name), text)
+	if a.talked {
+		tellTeam(ctx, "Routine review: "+truncate(text, 1500))
+	} else {
+		post(ctx, openRoom(ctx, teamRoom, "alwayson team"), spotUser(a.name), text)
+	}
 	return Report{Kind: KindReasoning, Agent: a.name, Text: text, Steps: a.steps}, nil
 }
 

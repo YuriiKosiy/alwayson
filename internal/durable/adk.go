@@ -39,7 +39,7 @@ type adkAgent struct {
 	maxCalls    int
 	progress    func(note string) // told before every model call and tool call
 	// inbox is what was written to the agent so far; it goes with every call.
-	inbox func() []string
+	inbox func(agent.Context) []string
 	// guard may change a tool call's arguments, or refuse it.
 	guard func(tool string, args map[string]any) error
 }
@@ -76,11 +76,11 @@ func (a adkAgent) run(ctx workflow.Context) (string, error) {
 			}
 			return nil, nil
 		}},
-		BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(callCtx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 			calls++
 			a.progress(fmt.Sprintf("model call %d", calls))
 			if a.inbox != nil {
-				for _, m := range a.inbox() {
+				for _, m := range a.inbox(callCtx) {
 					req.Contents = append(req.Contents, genai.NewContentFromText(m, genai.RoleUser))
 				}
 			}

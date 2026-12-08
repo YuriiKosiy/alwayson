@@ -18,6 +18,9 @@ import (
 
 const api = "/_matrix/client/v3"
 
+// openPrefix starts the alias of a room the leader and spots talk in.
+const openPrefix = "bus-"
+
 // Client talks to one Matrix server.
 type Client struct {
 	Base       string // http://host:port
@@ -30,10 +33,12 @@ type Client struct {
 
 // Message is a text message in a room.
 type Message struct {
-	ID     string // the event id
-	Room   string
-	Sender string // full user id
-	Body   string
+	ID      string // the event id
+	Room    string
+	Sender  string // full user id
+	Body    string
+	ReplyTo string // the message this one answers
+	Final   bool   // the answer that ends a task
 }
 
 type apiError struct {
@@ -160,8 +165,14 @@ func (c *Client) EnsureRoom(ctx context.Context, sender, alias, name, topic stri
 	for _, u := range invite {
 		users = append(users, c.UserID(u))
 	}
+	preset := "private_chat"
+	if strings.HasPrefix(alias, openPrefix) {
+		// A spot joins by itself. The server has no sign-up: only its own
+		// agents and the operator exist to join.
+		preset = "public_chat"
+	}
 	err = c.do(ctx, http.MethodPost, api+"/createRoom", sender, map[string]any{
-		"room_alias_name": alias, "name": name, "topic": topic, "preset": "private_chat", "invite": users,
+		"room_alias_name": alias, "name": name, "topic": topic, "preset": preset, "invite": users,
 	}, &found)
 	return found.RoomID, err
 }

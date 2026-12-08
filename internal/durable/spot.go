@@ -18,6 +18,7 @@ import (
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/mcptoolset"
 
+	"github.com/triageagent-dev/alwayson/internal/matrix"
 	mcpclient "github.com/triageagent-dev/alwayson/internal/mcp/client"
 	mcpserver "github.com/triageagent-dev/alwayson/internal/mcp/server"
 )
@@ -128,6 +129,31 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 	if err := workflow.SetQueryHandler(ctx, QueryStatus, func() (Status, error) { return st, nil }); err != nil {
 		return res, err
 	}
+	// The task is in the room: read it there, and answer there.
+	talking, seen := false, in.Request
+	if in.Room != "" && in.Request != "" {
+		var task string
+		if err := workflow.ExecuteActivity(roomActivity(ctx), actRoomTask, in.Room, in.Request).Get(ctx, &task); err != nil {
+			workflow.GetLogger(ctx).Warn("task not read from the room", "error", err)
+		} else {
+			talking, in.Goal = true, task
+		}
+	}
+	say := func(wctx workflow.Context, text string, final bool) bool {
+		if !talking {
+			return false
+		}
+		replyTo := ""
+		if final {
+			replyTo = in.Request
+		}
+		if err := workflow.ExecuteActivity(roomActivity(wctx), actRoomSay, in.Room, text, replyTo, final).Get(wctx, nil); err != nil {
+			workflow.GetLogger(wctx).Warn("not written to the room", "error", err)
+			return false
+		}
+		return true
+	}
+	say(ctx, "On it.", false)
 	tell := func(p Progress) {
 		if parent := workflow.GetInfo(ctx).ParentWorkflowExecution; parent != nil {
 			// Not waited for: a leader that is away must not hold up the work.
@@ -141,7 +167,10 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 
 	var findings []string
 	progress, err := functiontool.New(functiontool.Config{Name: "report_progress", Description: "Tell your leader a milestone."},
-		func(_ agent.Context, a progressArgs) (map[string]any, error) {
+		func(toolCtx agent.Context, a progressArgs) (map[string]any, error) {
+			if wctx, ok := googleadk.WorkflowContext(toolCtx); ok {
+				say(wctx, a.Note, false)
+			}
 			st.Steps = append(st.Steps, Step{Do: a.Note})
 			findings = append(findings, a.Note)
 			if a.Hypothesis {
@@ -185,7 +214,17 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 	// Messages the leader passed on. Kept, so every later call sees them.
 	var written []string
 	messages := workflow.GetSignalChannel(ctx, SignalMessage)
-	inbox := func() []string {
+	inbox := func(callCtx agent.Context) []string {
+		if wctx, ok := googleadk.WorkflowContext(callCtx); ok && talking {
+			var news []matrix.Message
+			if err := workflow.ExecuteActivity(roomActivity(wctx), actRoomNews, in.Room, seen).Get(wctx, &news); err != nil {
+				workflow.GetLogger(wctx).Warn("room not read", "error", err)
+			}
+			for _, m := range news {
+				seen = m.ID
+				written = append(written, fmt.Sprintf("Message from %s: %s", matrix.Localpart(m.Sender), m.Body))
+			}
+		}
 		for {
 			var m Message
 			if !messages.ReceiveAsync(&m) {
@@ -206,21 +245,33 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 	}.run(ctx)
 	if err != nil {
 		st.State = "failed"
+		say(ctx, "I could not finish: "+truncate(errText(err), 500), true)
 		return res, err
 	}
 	if text == "" || text == stoppedAtLimit {
 		text = "No final answer within the step limit. Findings so far: " + strings.Join(findings, " ")
 	}
+	answer := text
+	if in.Kind == KindWatch && res.Summary != "" {
+		answer = res.Summary
+	}
+	st.State, st.Report = "done", text
+	if say(ctx, answer, true) {
+		// The leader reads the answer in the room.
+		res.Text, res.Summary = "", ""
+		return res, nil
+	}
 	res.Text = text
 	if res.Summary == "" {
 		res.Summary = text
 	}
-	st.State, st.Report = "done", text
 	return res, nil
 }
 
 // SpotConfig is what a spot works with.
 type SpotConfig struct {
+	Matrix *matrix.Client // nil: the spot cannot talk in rooms
+
 	Servers     []mcpclient.ServerSpec
 	Allow       map[string][]string // per server; a server without an entry offers every tool
 	AllowOwners []string
@@ -260,6 +311,9 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 		TaskQueueActivitiesPerSecond:       2,
 	})
 	w.RegisterWorkflowWithOptions(host.Run, workflow.RegisterOptions{Name: SpotWorkflowName})
+	if cfg.Matrix != nil {
+		(&spotRoom{m: cfg.Matrix, user: spotUser(o.AgentQueue)}).register(w.RegisterActivityWithOptions)
+	}
 	if err := w.Start(); err != nil {
 		return err
 	}
