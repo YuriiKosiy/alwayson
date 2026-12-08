@@ -15,7 +15,12 @@ import (
 func TestRoomsMessagesAndSync(t *testing.T) {
 	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "Bearer tok", r.Header.Get("Authorization"))
+		want := "Bearer tok"
+		if strings.HasSuffix(r.URL.Path, "/sync") {
+			want = "Bearer session" // not the application service's token
+			require.Empty(t, r.URL.Query().Get("user_id"))
+		}
+		require.Equal(t, want, r.Header.Get("Authorization"))
 		body, _ := io.ReadAll(r.Body)
 		calls = append(calls, r.Method+" "+r.URL.Path+" "+r.URL.Query().Get("user_id")+" "+string(body))
 		reply := func(code int, v any) { w.WriteHeader(code); _ = json.NewEncoder(w).Encode(v) }
@@ -24,6 +29,8 @@ func TestRoomsMessagesAndSync(t *testing.T) {
 			reply(404, map[string]string{"errcode": "M_NOT_FOUND"})
 		case strings.HasSuffix(r.URL.Path, "/createRoom"):
 			reply(200, map[string]string{"room_id": "!r:s"})
+		case strings.HasSuffix(r.URL.Path, "/login"):
+			reply(200, map[string]string{"access_token": "session"})
 		case strings.HasSuffix(r.URL.Path, "/register"):
 			reply(400, map[string]string{"errcode": "M_USER_IN_USE"})
 		case strings.HasSuffix(r.URL.Path, "/sync"):

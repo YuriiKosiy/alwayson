@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -306,12 +307,21 @@ func TestKubeGuardTakesNoArgumentsAndRefusesAnotherContext(t *testing.T) {
 
 // talk asks for a tool until it has been written to, then answers with what it
 // was told.
-type talk struct{ calls int }
+type talk struct {
+	calls int
+	sent  chan struct{} // closed once the message is on its way
+}
 
 func (s *talk) Name() string { return fake }
 
 func (s *talk) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	s.calls++
+	if s.calls == 2 {
+		select { // keeps the spot working until the person has written
+		case <-s.sent:
+		case <-time.After(10 * time.Second):
+		}
+	}
 	return func(yield func(*model.LLMResponse, error) bool) {
 		for _, c := range req.Contents {
 			for _, p := range c.Parts {
@@ -328,7 +338,7 @@ func (s *talk) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool)
 func TestWhatIsWrittenInTheRoomReachesTheSpot(t *testing.T) {
 	var s testsuite.WorkflowTestSuite
 	e := s.NewTestWorkflowEnvironment()
-	llm := &talk{}
+	llm := &talk{sent: make(chan struct{})}
 	acts, err := googleadk.NewActivities(googleadk.Config{
 		Models: map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
 	})
@@ -340,6 +350,7 @@ func TestWhatIsWrittenInTheRoomReachesTheSpot(t *testing.T) {
 	remembers(e)
 	e.OnActivity(leaderActs.OpenRoom, mock.Anything, mock.Anything, mock.Anything).Return("!room", nil)
 	var posts []string
+	var once sync.Once
 	e.OnActivity(leaderActs.Post, mock.Anything, "!room", mock.Anything, mock.Anything).Return(
 		func(_ context.Context, _, speaker, said string) error {
 			who := "leader"
@@ -348,8 +359,11 @@ func TestWhatIsWrittenInTheRoomReachesTheSpot(t *testing.T) {
 			}
 			posts = append(posts, who+": "+said)
 			// The first thing the spot says is answered by a person.
-			if said == "still looking" && len(posts) < 3 {
-				e.SignalWorkflow(SignalMessage, Message{From: "operator", Text: "look at the registry"})
+			if said == "still looking" {
+				once.Do(func() {
+					e.SignalWorkflow(SignalMessage, Message{From: "operator", Text: "look at the registry"})
+					close(llm.sent)
+				})
 			}
 			return nil
 		})

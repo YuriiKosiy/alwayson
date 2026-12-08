@@ -24,6 +24,8 @@ type Client struct {
 	ServerName string
 	Token      string // the application service's as_token
 	HTTP       *http.Client
+
+	syncToken string // the sender's own session, for /sync
 }
 
 // Message is a text message in a room.
@@ -58,6 +60,10 @@ func Localpart(userID string) string {
 }
 
 func (c *Client) do(ctx context.Context, method, path, asUser string, body, out any) error {
+	return c.call(ctx, c.Token, method, path, asUser, body, out)
+}
+
+func (c *Client) call(ctx context.Context, token, method, path, asUser string, body, out any) error {
 	u := strings.TrimRight(c.Base, "/") + path
 	if asUser != "" {
 		sep := "?"
@@ -78,7 +84,7 @@ func (c *Client) do(ctx context.Context, method, path, asUser string, body, out 
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -170,8 +176,23 @@ func (c *Client) Alias(ctx context.Context, sender, room string) (string, error)
 	return name, err
 }
 
+// session signs the application service in as one of its users.
+func (c *Client) session(ctx context.Context, localpart string) (string, error) {
+	var out struct {
+		AccessToken string `json:"access_token"`
+	}
+	err := c.do(ctx, http.MethodPost, api+"/login", "", map[string]any{
+		"type":       "m.login.application_service",
+		"identifier": map[string]string{"type": "m.id.user", "user": localpart},
+		"device_id":  "alwayson",
+	}, &out)
+	return out.AccessToken, err
+}
+
 // Sync waits for new messages in the rooms sender is in. With an empty since it
-// returns only the position to go on from.
+// returns only the position to go on from. A server does not let an application
+// service sync by naming a user, so it signs in as sender; call it from one
+// goroutine.
 func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, string, error) {
 	q := url.Values{"timeout": {"25000"}}
 	if since == "" {
@@ -196,7 +217,17 @@ func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, str
 			} `json:"join"`
 		} `json:"rooms"`
 	}
-	if err := c.do(ctx, http.MethodGet, api+"/sync?"+q.Encode(), sender, nil, &out); err != nil {
+	if c.syncToken == "" {
+		token, err := c.session(ctx, sender)
+		if err != nil {
+			return nil, since, err
+		}
+		c.syncToken = token
+	}
+	if err := c.call(ctx, c.syncToken, http.MethodGet, api+"/sync?"+q.Encode(), "", nil, &out); err != nil {
+		if hasCode(err, "M_UNKNOWN_TOKEN") {
+			c.syncToken = ""
+		}
 		return nil, since, err
 	}
 	var msgs []Message

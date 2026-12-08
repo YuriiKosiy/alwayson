@@ -140,7 +140,8 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 		sel.AddReceive(messages, func(c workflow.ReceiveChannel, _ bool) {
 			var m Message
 			c.Receive(ctx, &m)
-			if err := workflow.SignalExternalWorkflow(ctx, id, "", SignalMessage, m).Get(ctx, nil); err != nil {
+			// Waits for a child that is still starting, where a signal by id is refused.
+			if err := child.SignalChildWorkflow(ctx, SignalMessage, m).Get(ctx, nil); err != nil {
 				a.inbox = append(a.inbox, m) // for the next task
 			}
 		})
