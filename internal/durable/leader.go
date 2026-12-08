@@ -166,7 +166,10 @@ func (a *LeaderActivities) Remember(ctx context.Context, kind, about, workflowID
 	if a.deps.Remember == nil {
 		return nil
 	}
-	return a.deps.Remember(ctx, text, kind+" report: "+truncate(about, 80), kind, truncate(about, 120), "7d",
+	// x-ray reads about as part of "key=value,key=value": a person's sentence
+	// may hold both signs.
+	attr := strings.NewReplacer(",", ";", "=", " ", "\n", " ").Replace(about)
+	return a.deps.Remember(ctx, text, kind+" report: "+truncate(about, 80), kind, truncate(attr, 120), "7d",
 		map[string]string{"source": "alwayson-durable", "workflow": workflowID})
 }
 

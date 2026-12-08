@@ -401,3 +401,16 @@ func TestAMessageStopsAWatchOrAsksForACheckNow(t *testing.T) {
 	require.Len(t, checked, 1)
 	require.Less(t, checked[0].Sub(start), 5*time.Minute, "the check did not wait the hour")
 }
+
+func TestRememberTakesASentenceWithACommaAndAnEqualsSign(t *testing.T) {
+	var about, title string
+	a := &LeaderActivities{deps: LeaderDeps{Remember: func(_ context.Context, _, ti, _, ab, _ string, _ map[string]string) error {
+		about, title = ab, ti
+		return nil
+	}}}
+
+	require.NoError(t, a.Remember(context.Background(), KindRCA, "not ready, find out why x=1", "id", "report"))
+
+	require.Equal(t, "not ready; find out why x 1", about)
+	require.Equal(t, "rca report: not ready, find out why x=1", title)
+}
