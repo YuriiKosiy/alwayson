@@ -123,6 +123,14 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	durableOpts.Log = log
+	durableOpts.Model = cfg.ReflectionModel
+	if durableOpts.AgentQueue != "" {
+		// A spot: an ADK agent on its own task queue, with its own MCP clients.
+		allow := cfg.AllowToolsFor()
+		return durable.RunSpot(ctx, durableOpts, durable.SpotConfig{Servers: cfg.MCPClientSpecs(), Allow: allow})
+	}
+
 	var mcpMgr *mcpclient.Manager
 	if len(cfg.MCPServers) > 0 {
 		mcpMgr = mcpclient.Connect(ctx, cfg.MCPClientSpecs(), log)
@@ -137,14 +145,7 @@ func run() error {
 	if workspace == "" {
 		workspace = cluster.Context
 	}
-	durableOpts.Log = log
-	durableOpts.Model = cfg.ReflectionModel
 
-	if durableOpts.AgentQueue != "" {
-		// A spot: an ADK agent on its own task queue, with its own MCP clients.
-		allow := cfg.AllowToolsFor()
-		return durable.RunSpot(ctx, durableOpts, durable.SpotConfig{Servers: cfg.MCPClientSpecs(), Allow: allow})
-	}
 
 	store := issue.NewStore()
 	evbuf := observe.NewEventBuffer(cfg.EventsBuffer)
