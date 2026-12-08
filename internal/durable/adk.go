@@ -33,6 +33,8 @@ type adkAgent struct {
 	toolsets    []tool.Toolset
 	maxCalls    int
 	progress    func(note string) // told before every model call and tool call
+	// guard may change a tool call's arguments, or refuse it.
+	guard func(tool string, args map[string]any) error
 }
 
 func (a adkAgent) run(ctx workflow.Context) (string, error) {
@@ -59,6 +61,14 @@ func (a adkAgent) run(ctx workflow.Context) (string, error) {
 		})),
 		Tools:    a.tools,
 		Toolsets: a.toolsets,
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(_ agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
+			if a.guard != nil {
+				if err := a.guard(t.Name(), args); err != nil {
+					return map[string]any{"error": err.Error()}, nil // refused: the call is not made
+				}
+			}
+			return nil, nil
+		}},
 		BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 			calls++
 			a.progress(fmt.Sprintf("model call %d", calls))

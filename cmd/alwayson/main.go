@@ -128,7 +128,10 @@ func run() error {
 	if durableOpts.AgentQueue != "" {
 		// A spot: an ADK agent on its own task queue, with its own MCP clients.
 		allow := cfg.AllowToolsFor()
-		return durable.RunSpot(ctx, durableOpts, durable.SpotConfig{Servers: cfg.MCPClientSpecs(), Allow: allow})
+		return durable.RunSpot(ctx, durableOpts, durable.SpotConfig{
+			Servers: cfg.MCPClientSpecs(), Allow: allow,
+			AllowOwners: []string{"triageagent-dev"}, KubeContext: cluster.Context,
+		})
 	}
 
 	var mcpMgr *mcpclient.Manager
@@ -145,7 +148,6 @@ func run() error {
 	if workspace == "" {
 		workspace = cluster.Context
 	}
-
 
 	store := issue.NewStore()
 	evbuf := observe.NewEventBuffer(cfg.EventsBuffer)

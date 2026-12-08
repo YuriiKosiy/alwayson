@@ -3,11 +3,14 @@ package durable
 import (
 	"context"
 	"fmt"
+	"maps"
+	"strings"
 
 	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/mcptoolset"
@@ -23,6 +26,8 @@ const spotSystem = "You are a spot: a worker of alwayson, a read-only Kubernetes
 	"Say so when you do not know. "
 
 var tasks = map[string]string{
+	KindReflection: "Task: reflect on the new observations. Check them with your tools and say which belong " +
+		"together, which are noise and which are still breaking something. Your leader decides what to do.",
 	KindRCA: "Task: find the root cause of the problem you are given. Early on, give your first hypothesis " +
 		"with report_progress and hypothesis=true, then check it.",
 	KindReasoning: "Task: routine review of the cluster's current state. Report only what needs attention.",
@@ -39,11 +44,56 @@ type verdictArgs struct {
 	Summary  string `json:"summary" jsonschema:"what you see now, in one or two sentences"`
 }
 
-// spotHost holds what this spot was started with: its MCP servers and the tools
-// each may offer. It must not change between a restart and the replay.
+// spotHost holds what this spot was started with: its MCP servers, the tools
+// each may offer and the limits on their calls. It must not change between a
+// restart and the replay.
 type spotHost struct {
-	servers []string
-	allow   map[string][]string
+	servers     []string
+	allow       map[string][]string // a server without an entry offers every tool
+	owners      []string            // GitHub owners a gh call may name
+	kubeContext string              // the only context a k8s call may use
+}
+
+// guard applies the limits alwayson puts on upstream tools (see mcpserver's
+// gateway) to a call of one server's tool.
+func (h *spotHost) guard(server string, args map[string]any) error {
+	switch strings.ToLower(server) {
+	case "gh", "github":
+		return mcpserver.CheckGitHubOwner(args, h.owners)
+	case "k8s", "kubernetes", "kube":
+		pinned, err := mcpserver.PinKubeContext(args, h.kubeContext)
+		if err != nil {
+			return err
+		}
+		maps.Copy(args, pinned)
+	}
+	return nil
+}
+
+// tracked notes which server each tool of a toolset comes from.
+type tracked struct {
+	tool.Toolset
+	server string
+	from   map[string]string
+}
+
+// Tools implements tool.Toolset.
+func (t tracked) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
+	list, err := t.Toolset.Tools(ctx)
+	for _, x := range list {
+		t.from[x.Name()] = t.server
+	}
+	return list, err
+}
+
+// ProcessRequest keeps the library toolset's own request processing.
+func (t tracked) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	if p, ok := t.Toolset.(interface {
+		ProcessRequest(agent.Context, *model.LLMRequest) error
+	}); ok {
+		return p.ProcessRequest(ctx, req)
+	}
+	return nil
 }
 
 // Run is one task: an ADK agent as a workflow.
@@ -89,17 +139,19 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		tools = append(tools, verdict)
 	}
 	var toolsets []tool.Toolset
+	from := map[string]string{} // tool name -> server
 	for _, name := range h.servers {
-		patterns := h.allow[name]
-		toolsets = append(toolsets, googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{
+		patterns := h.allow[strings.ToLower(name)]
+		toolsets = append(toolsets, tracked{server: name, from: from, Toolset: googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{
 			Name:       name,
 			ToolFilter: func(_ agent.ReadonlyContext, t tool.Tool) bool { return mcpserver.ToolAllowed(patterns, t.Name()) },
-		}))
+		})})
 	}
 
 	text, err := adkAgent{
 		name: "spot", instruction: spotSystem + tasks[in.Kind], model: in.Model, goal: in.Goal,
 		tools: tools, toolsets: toolsets, maxCalls: in.MaxCalls, progress: note,
+		guard: func(t string, args map[string]any) error { return h.guard(from[t], args) },
 	}.run(ctx)
 	if err != nil {
 		st.State = "failed"
@@ -115,19 +167,18 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 
 // SpotConfig is what a spot works with.
 type SpotConfig struct {
-	Servers []mcpclient.ServerSpec
-	Allow   map[string][]string // per server; a server without an entry offers nothing
+	Servers     []mcpclient.ServerSpec
+	Allow       map[string][]string // per server; a server without an entry offers every tool
+	AllowOwners []string
+	KubeContext string
 }
 
 // RunSpot serves the spot's own task queue until ctx ends: its ADK workflow and
 // the model and tool activities of that workflow.
 func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
-	host := &spotHost{allow: cfg.Allow}
+	host := &spotHost{allow: cfg.Allow, owners: cfg.AllowOwners, kubeContext: cfg.KubeContext}
 	factories := map[string]googleadk.MCPFactory{}
 	for _, spec := range cfg.Servers {
-		if len(cfg.Allow[spec.Name]) == 0 {
-			continue
-		}
 		host.servers = append(host.servers, spec.Name)
 		factories[spec.Name] = func(context.Context) (tool.Toolset, error) {
 			t, err := mcpclient.Transport(spec)

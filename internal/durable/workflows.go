@@ -23,7 +23,8 @@ const (
 )
 
 const leaderSystem = "You are alwayson, the leader of a read-only Kubernetes triage team. " +
-	"You are given new observations, what x-ray memory knows and what is already being worked on. " +
+	"You are given new observations, what x-ray memory knows, what is already being worked on and " +
+	"what your reflection spot found. You only decide; spots do the work. " +
 	"Decide whether one problem needs a root cause analysis now, and answer by calling decide exactly once. " +
 	"Escalate only a problem that is still breaking something and that nobody is working on; " +
 	"never start-up noise that has passed."
@@ -404,8 +405,8 @@ func waitForCheck(ctx workflow.Context, control workflow.ReceiveChannel, every *
 	}
 }
 
-// ReflectionWorkflow gathers observations until they go quiet, then has the
-// leader decide about them once.
+// ReflectionWorkflow gathers observations until they go quiet, then reflects on
+// them once.
 func ReflectionWorkflow(ctx workflow.Context, in ReflectionInput) (Report, error) {
 	pending := in.Pending
 	ch := workflow.GetSignalChannel(ctx, SignalObservations)
@@ -492,21 +493,30 @@ func escalate(ctx workflow.Context, in ReflectionInput, e Escalation) string {
 	return id
 }
 
-// reflectOnce is the leader's decision about what it saw: with what x-ray
-// remembers and what is already running in front of it.
+// reflectOnce has a spot reflect on what the leader saw, and the leader decide
+// on that: with what x-ray remembers and what is already running in front of it.
 func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (Report, error) {
 	var situation string
 	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Awareness, obs).Get(ctx, &situation); err != nil {
 		return Report{}, err
 	}
-	e, err := decide(ctx, in.Model, situation)
+	a, err := startSpot(ctx, KindReflection)
 	if err != nil {
 		return Report{}, err
 	}
-	report := Report{Kind: KindReflection, Text: e.Reason}
+	res, err := a.run(ctx, SpotInput{Kind: KindReflection, Model: in.Model, MaxCalls: in.MaxSteps, Goal: situation}, nil)
+	a.stop(ctx) // free the worker before anything else is started
+	if err != nil {
+		return Report{}, err
+	}
+	remember(ctx, KindReflection, "cluster", res.Text)
+	report := Report{Kind: KindReflection, Agent: a.name, Text: res.Text, Steps: a.steps}
+	e, err := decide(ctx, in.Model, situation+"\nYour reflection spot found:\n"+truncate(res.Text, 6000))
+	if err != nil {
+		return report, err
+	}
 	if e.Escalate && in.Escalate {
 		report.Started = escalate(ctx, in, e)
-		remember(ctx, KindReflection, e.Subject, "Decided to investigate "+e.Object+": "+e.Reason)
 	}
 	return report, nil
 }

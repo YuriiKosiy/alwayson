@@ -2,6 +2,7 @@ package durable
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,8 @@ import (
 
 const fake = "fake-model"
 
+var ghOwners []string // owners the fake GitHub server was asked about
+
 // env runs workflows with a scripted model and a fake k8s MCP server behind the
 // same activities a spot and the leader register.
 func env(t *testing.T, responses ...*model.LLMResponse) *testsuite.TestWorkflowEnvironment {
@@ -30,14 +33,23 @@ func env(t *testing.T, responses ...*model.LLMResponse) *testsuite.TestWorkflowE
 		AddTool("events_list", "list events", &genai.Schema{Type: genai.TypeObject}, func(map[string]any) (map[string]any, error) {
 			return map[string]any{"events": strings.Repeat("x", 2*maxToolResult)}, nil
 		})
+	gh := googleadk.NewFakeMCPServer("gh").
+		AddTool("get_file_contents", "read a file", &genai.Schema{Type: genai.TypeObject}, func(args map[string]any) (map[string]any, error) {
+			ghOwners = append(ghOwners, fmt.Sprint(args["owner"]))
+			return map[string]any{"ok": true}, nil
+		})
+	ghOwners = nil
 	acts, err := googleadk.NewActivities(googleadk.Config{
-		Models:      map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
-		MCPToolsets: map[string]googleadk.MCPFactory{"k8s": func(context.Context) (tool.Toolset, error) { return k8s, nil }},
+		Models: map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
+		MCPToolsets: map[string]googleadk.MCPFactory{
+			"k8s": func(context.Context) (tool.Toolset, error) { return k8s, nil },
+			"gh":  func(context.Context) (tool.Toolset, error) { return gh, nil },
+		},
 	})
 	require.NoError(t, err)
 	acts.Register(e)
 	e.RegisterActivity(&LeaderActivities{})
-	host := &spotHost{servers: []string{"k8s"}, allow: map[string][]string{"k8s": {"events_*"}}}
+	host := &spotHost{servers: []string{"k8s", "gh"}, allow: map[string][]string{"k8s": {"events_*"}}, owners: []string{"mine"}}
 	e.RegisterWorkflowWithOptions(host.Run, workflow.RegisterOptions{Name: SpotWorkflowName})
 	e.RegisterWorkflow(RCAWorkflow)
 	return e
@@ -86,6 +98,15 @@ func TestSpotUsesToolsAndAnswers(t *testing.T) {
 	require.Contains(t, st.Steps, Step{Do: "tool events_list"})
 }
 
+func TestSpotHasGitHubOnlyForItsOwners(t *testing.T) {
+	e := env(t, call("get_file_contents", map[string]any{"owner": "other"}), call("get_file_contents", map[string]any{"owner": "mine"}), text("read"))
+
+	e.ExecuteWorkflow(SpotWorkflowName, SpotInput{Kind: KindRCA, Model: fake, Goal: "x"})
+
+	require.NoError(t, e.GetWorkflowError())
+	require.Equal(t, []string{"mine"}, ghOwners)
+}
+
 func TestRCAFollowsItsSpot(t *testing.T) {
 	e := env(t, call("report_progress", map[string]any{"note": "bad image", "hypothesis": true}), text("root cause"))
 	spawns(e)
@@ -118,8 +139,9 @@ func TestLeaderWakesAQuietSpot(t *testing.T) {
 	e.AssertNumberOfCalls(t, "Spawn", 4)
 }
 
-func TestLeaderDecidesAndEscalates(t *testing.T) {
-	e := env(t, call("decide", map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found", "reason": "still failing"}), text("done"))
+func TestSpotReflectsAndTheLeaderDecides(t *testing.T) {
+	e := env(t, text("ego is still failing"), call("decide", map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found", "reason": "still failing"}), text("done"))
+	spawns(e)
 	remembers(e)
 	var seen []Observation
 	e.OnActivity(leaderActs.Awareness, mock.Anything, mock.Anything).Return(
@@ -137,6 +159,9 @@ func TestLeaderDecidesAndEscalates(t *testing.T) {
 	var r Report
 	require.NoError(t, e.GetWorkflowResult(&r))
 	require.Len(t, seen, 1)
+	require.Equal(t, "ego is still failing", r.Text)
+	require.True(t, strings.HasPrefix(r.Agent, "ao-reflection-"))
+	e.AssertCalled(t, "Remove", mock.Anything, r.Agent)
 	require.Equal(t, "rca-auto-ego-helmrelease-ego", r.Started)
 	require.Equal(t, "chart not found", asked.Subject)
 	require.Equal(t, fake, asked.Model)

@@ -19,7 +19,7 @@ signals its progress; the leader wakes a spot that goes quiet.
 
 | Loop | Started by | Done by | Patterns |
 |---|---|---|---|
-| Reflection | Warning events and issue changes | the leader decides | Signal with Start, event accumulator, Continue-As-New |
+| Reflection | Warning events and issue changes | a spot reflects, the leader decides | Signal with Start, event accumulator, Continue-As-New |
 | Reasoning | a Temporal Schedule (`--reasoning-interval`) | a spot | schedule, overlap skip |
 | RCA | on demand (HTTP, chat, voice, MCP), or the leader's decision | a spot | child workflow on the spot's queue, early return (Update) |
 | Watch (long-running) | an RCA with `watch` | a spot, suspended between checks | updatable timer, signals |

@@ -7,7 +7,8 @@
 // workflow's history, so a spot that restarts continues from its last finished
 // call, with or without the leader.
 //
-//   - reflection: started by events; the leader decides (Signal with Start)
+//   - reflection: started by events (Signal with Start); a spot reflects and
+//     the leader only decides
 //   - reasoning: started by a Temporal Schedule; a spot reviews
 //   - RCA: on demand or by the leader's decision; the first hypothesis comes
 //     back early (Update)
