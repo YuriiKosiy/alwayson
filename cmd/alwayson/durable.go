@@ -10,6 +10,7 @@ import (
 	"github.com/triageagent-dev/alwayson/internal/durable"
 	"github.com/triageagent-dev/alwayson/internal/issue"
 	"github.com/triageagent-dev/alwayson/internal/observe"
+	"github.com/triageagent-dev/alwayson/internal/xray"
 )
 
 // observer passes warnings on to the event pipeline and tells the durable
@@ -72,8 +73,17 @@ func truncateLine(s string, n int) string {
 	return string(r)
 }
 
-// subAgent runs this process as a sub-agent: tools and a model, on its own
-// task queue, and nothing else.
-func subAgent(ctx context.Context, opts durable.Options, acts *durable.AgentActivities) error {
-	return durable.RunSubAgent(ctx, opts, acts)
+// recallNotes is x-ray memory as the leader reads it before a decision.
+func recallNotes(xr *xray.Client) func(context.Context, string) ([]string, error) {
+	return func(ctx context.Context, query string) ([]string, error) {
+		notes, err := xr.Recall(ctx, query, 6)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]string, 0, len(notes))
+		for _, n := range notes {
+			out = append(out, n.Title+": "+n.Text)
+		}
+		return out, nil
+	}
 }

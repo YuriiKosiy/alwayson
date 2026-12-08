@@ -2,7 +2,6 @@ package durable
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,114 +10,166 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
-
-	"github.com/triageagent-dev/alwayson/internal/llm"
 )
 
-func env(t *testing.T) *testsuite.TestWorkflowEnvironment {
+const fake = "fake-model"
+
+// env runs workflows with a scripted model and a fake k8s MCP server behind the
+// same activities a spot and the leader register.
+func env(t *testing.T, responses ...*model.LLMResponse) *testsuite.TestWorkflowEnvironment {
 	var s testsuite.WorkflowTestSuite
 	e := s.NewTestWorkflowEnvironment()
+	llm := googleadk.NewFakeModel(responses...)
+	k8s := googleadk.NewFakeMCPServer("k8s").
+		AddTool("events_list", "list events", &genai.Schema{Type: genai.TypeObject}, func(map[string]any) (map[string]any, error) {
+			return map[string]any{"events": strings.Repeat("x", 2*maxToolResult)}, nil
+		})
+	acts, err := googleadk.NewActivities(googleadk.Config{
+		Models:      map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
+		MCPToolsets: map[string]googleadk.MCPFactory{"k8s": func(context.Context) (tool.Toolset, error) { return k8s, nil }},
+	})
+	require.NoError(t, err)
+	acts.Register(e)
 	e.RegisterActivity(&LeaderActivities{})
-	e.RegisterActivity(&AgentActivities{})
+	host := &spotHost{servers: []string{"k8s"}, allow: map[string][]string{"k8s": {"events_*"}}}
+	e.RegisterWorkflowWithOptions(host.Run, workflow.RegisterOptions{Name: SpotWorkflowName})
+	e.RegisterWorkflow(RCAWorkflow)
 	return e
 }
 
+func call(name string, args map[string]any) *model.LLMResponse {
+	return googleadk.FunctionCallResponse("id-"+name, name, args)
+}
+
+func text(s string) *model.LLMResponse { return googleadk.TextResponse(s) }
+
 func spawns(e *testsuite.TestWorkflowEnvironment) {
 	e.OnActivity(leaderActs.Spawn, mock.Anything, mock.Anything).Return(nil)
+	e.OnActivity(leaderActs.Suspend, mock.Anything, mock.Anything).Return(nil)
 	e.OnActivity(leaderActs.Remove, mock.Anything, mock.Anything).Return(nil)
+}
+
+func remembers(e *testsuite.TestWorkflowEnvironment) {
+	e.OnActivity(leaderActs.Remember, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 }
 
 // updateResult records what an Update answered.
 type updateResult struct {
 	value any
 	err   error
-	done  bool
 }
 
-func (u *updateResult) Accept()        {}
-func (u *updateResult) Reject(e error) { u.err, u.done = e, true }
-func (u *updateResult) Complete(v any, e error) {
-	u.value, u.err, u.done = v, e, true
+func (u *updateResult) Accept()                 {}
+func (u *updateResult) Reject(e error)          { u.err = e }
+func (u *updateResult) Complete(v any, e error) { u.value, u.err = v, e }
+
+func TestSpotUsesToolsAndAnswers(t *testing.T) {
+	e := env(t, call("report_progress", map[string]any{"note": "bad image", "hypothesis": true}), call("events_list", nil), text("root cause"))
+
+	e.ExecuteWorkflow(SpotWorkflowName, SpotInput{Kind: KindRCA, Model: fake, Goal: "pod crashes"})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r SpotResult
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Equal(t, "root cause", r.Text)
+	v, err := e.QueryWorkflow(QueryStatus)
+	require.NoError(t, err)
+	var st Status
+	require.NoError(t, v.Get(&st))
+	require.Equal(t, "bad image", st.Hypothesis)
+	require.Contains(t, st.Steps, Step{Do: "tool events_list"})
 }
 
-func TestRCAGivesHypothesisThenInvestigates(t *testing.T) {
-	e := env(t)
+func TestRCAFollowsItsSpot(t *testing.T) {
+	e := env(t, call("report_progress", map[string]any{"note": "bad image", "hypothesis": true}), text("root cause"))
 	spawns(e)
-	e.OnActivity(agentActs.CallTool, mock.Anything, mock.Anything, mock.Anything).Return(map[string]any{"ok": true}, nil)
-	turn := 0
-	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, in GenerateInput) (GenerateOutput, error) {
-			turn++
-			switch turn {
-			case 1:
-				require.False(t, in.WithTools)
-				return GenerateOutput{Text: "first guess"}, nil
-			case 2:
-				return GenerateOutput{Calls: []llm.ToolCall{{ID: "1", Name: "k8s_pods_log"}}, Raw: json.RawMessage(`{"role":"model"}`)}, nil
-			default:
-				require.Len(t, in.Turns, 3) // question, the model's call, the result
-				return GenerateOutput{Text: "root cause"}, nil
-			}
-		})
-	var saved string
-	e.OnActivity(leaderActs.Remember, mock.Anything, KindRCA, "pod crashes", mock.Anything, mock.Anything).Return(
-		func(_ context.Context, _, _, _, text string) error { saved = text; return nil })
+	remembers(e)
 	update := &updateResult{}
 	e.RegisterDelayedCallback(func() { e.UpdateWorkflow(UpdateHypothesis, "u1", update) }, 0)
 
-	e.ExecuteWorkflow(RCAWorkflow, RCARequest{Subject: "pod crashes", Namespace: "default"})
+	e.ExecuteWorkflow(RCAWorkflow, RCARequest{Subject: "pod crashes", Model: fake})
 
 	require.NoError(t, e.GetWorkflowError())
 	var r Report
 	require.NoError(t, e.GetWorkflowResult(&r))
 	require.Equal(t, "root cause", r.Text)
-	require.Equal(t, "root cause", saved)
-	require.True(t, update.done)
 	require.NoError(t, update.err)
-	require.Equal(t, "first guess", update.value)
+	require.Equal(t, "bad image", update.value)
 	require.True(t, strings.HasPrefix(r.Agent, "ao-rca-"))
 	e.AssertCalled(t, "Remove", mock.Anything, r.Agent)
 }
 
-func TestRCARemovesTheAgentWhenTheModelRefuses(t *testing.T) {
+func TestLeaderWakesAQuietSpot(t *testing.T) {
 	e := env(t)
 	spawns(e)
-	e.OnActivity(agentActs.CallTool, mock.Anything, mock.Anything, mock.Anything).Return(map[string]any{}, nil)
-	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
-		GenerateOutput{}, temporal.NewNonRetryableApplicationError("model refused the call: bad key", "ModelRefused", nil)).Once()
+	remembers(e)
+	e.OnWorkflow(SpotWorkflowName, mock.Anything, mock.Anything).After(4*quietSpot-time.Minute).Return(SpotResult{Text: "late"}, nil)
 
-	e.ExecuteWorkflow(RCAWorkflow, RCARequest{Subject: "x"})
-
-	require.ErrorContains(t, e.GetWorkflowError(), "bad key")
-	e.AssertCalled(t, "Remove", mock.Anything, mock.Anything)
-}
-
-func TestReflectionTurnsABurstIntoOneRun(t *testing.T) {
-	e := env(t)
-	spawns(e)
-	runs, prompt := 0, ""
-	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, in GenerateInput) (GenerateOutput, error) {
-			runs++
-			prompt = in.Turns[0].Text
-			return GenerateOutput{Text: "noise"}, nil
-		})
-	e.OnActivity(leaderActs.Remember, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	a := Observation{Kind: "event", Namespace: "a", Object: "Pod/x", Reason: "BackOff", Message: "1"}
-	b := Observation{Kind: "event", Namespace: "b", Object: "Pod/y", Reason: "Failed", Message: "2"}
-	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalObservations, []Observation{a}) }, 0)
-	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalObservations, []Observation{a, b}) }, 20*time.Second)
-
-	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: 45 * time.Second, MaxWait: 5 * time.Minute, MinGap: time.Minute})
+	e.ExecuteWorkflow(RCAWorkflow, RCARequest{Subject: "x", Model: fake})
 
 	require.NoError(t, e.GetWorkflowError())
-	require.Equal(t, 1, runs)
-	require.Equal(t, 1, strings.Count(prompt, "Pod/x"))
-	require.Contains(t, prompt, "Pod/y")
+	// once to start it, then once for each quiet period
+	e.AssertNumberOfCalls(t, "Spawn", 4)
+}
+
+func TestLeaderDecidesAndEscalates(t *testing.T) {
+	e := env(t, call("decide", map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found", "reason": "still failing"}), text("done"))
+	remembers(e)
+	var seen []Observation
+	e.OnActivity(leaderActs.Awareness, mock.Anything, mock.Anything).Return(
+		func(_ context.Context, obs []Observation) (string, error) { seen = obs; return "situation", nil })
+	var asked RCARequest
+	e.OnWorkflow(RCAWorkflow, mock.Anything, mock.Anything).Return(
+		func(_ workflow.Context, r RCARequest) (Report, error) { asked = r; return Report{}, nil })
+	a := Observation{Kind: "event", Namespace: "ego", Object: "HelmChart/ego", Reason: "ChartPullError", Message: "1"}
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalObservations, []Observation{a}) }, 0)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalObservations, []Observation{a}) }, 20*time.Second)
+
+	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: 45 * time.Second, MaxWait: 5 * time.Minute, MinGap: time.Minute, Model: fake, Escalate: true})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Len(t, seen, 1)
+	require.Equal(t, "rca-auto-ego-helmrelease-ego", r.Started)
+	require.Equal(t, "chart not found", asked.Subject)
+	require.Equal(t, fake, asked.Model)
+	require.True(t, asked.Watch)
+}
+
+func TestWatchSuspendsBetweenChecksUntilResolved(t *testing.T) {
+	e := env(t,
+		call("report_verdict", map[string]any{"resolved": false, "summary": "still"}), text("a"),
+		call("report_verdict", map[string]any{"resolved": true, "summary": "gone"}), text("b"))
+	spawns(e)
+	remembers(e)
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Model: fake, Every: 5 * time.Minute, For: time.Hour})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "resolved. gone")
+	e.AssertNumberOfCalls(t, "Suspend", 1)
+	e.AssertNumberOfCalls(t, "Remove", 1)
+}
+
+func TestWatchStopsOnSignalWithoutASpot(t *testing.T) {
+	e := env(t)
+	remembers(e)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalWatch, WatchControl{Stop: true}) }, time.Minute)
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x"})
+
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "stopped")
 }
 
 func TestReasoningSkipsWhenThereIsNothing(t *testing.T) {
@@ -130,33 +181,6 @@ func TestReasoningSkipsWhenThereIsNothing(t *testing.T) {
 	var r Report
 	require.NoError(t, e.GetWorkflowResult(&r))
 	require.True(t, r.Skipped)
-	e.AssertNotCalled(t, "Spawn", mock.Anything, mock.Anything)
-}
-
-type seenLLM struct{ req llm.Request }
-
-func (s *seenLLM) Generate(_ context.Context, req llm.Request) (llm.Response, error) {
-	s.req = req
-	return llm.Response{Text: "ok", Raw: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ok", ThoughtSignature: []byte("sig")}}}}, nil
-}
-
-func TestThoughtSignatureSurvivesHistory(t *testing.T) {
-	var s testsuite.WorkflowTestSuite
-	ae := s.NewTestActivityEnvironment()
-	m := &seenLLM{}
-	acts := &AgentActivities{LLM: m, Model: "m"}
-	ae.RegisterActivity(acts)
-
-	v, err := ae.ExecuteActivity(acts.Generate, GenerateInput{Turns: []Turn{{Role: "user", Text: "q"}}})
-	require.NoError(t, err)
-	var out GenerateOutput
-	require.NoError(t, v.Get(&out))
-	_, err = ae.ExecuteActivity(acts.Generate, GenerateInput{Turns: []Turn{{Role: "model", Raw: out.Raw}}})
-	require.NoError(t, err)
-
-	c, ok := m.req.Turns[0].Raw.(*genai.Content)
-	require.True(t, ok)
-	require.Equal(t, []byte("sig"), c.Parts[0].ThoughtSignature)
 }
 
 func TestSpawnFillsTheTemplateAndResumes(t *testing.T) {
@@ -194,95 +218,8 @@ func TestSpawnFillsTheTemplateAndResumes(t *testing.T) {
 	require.Equal(t, "name: ao-rca-1 token: tok ca: Q0E=", applied)
 }
 
-func decision(name string, args map[string]any) GenerateOutput {
-	return GenerateOutput{Calls: []llm.ToolCall{{Name: name, Args: args}}}
-}
-
-func TestReflectionEscalatesToAnRCAThatOutlivesIt(t *testing.T) {
-	e := env(t)
-	spawns(e)
-	e.RegisterWorkflow(RCAWorkflow)
-	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, in GenerateInput) (GenerateOutput, error) {
-			if in.Decide == DecideEscalate {
-				return decision(DecideEscalate, map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found"}), nil
-			}
-			return GenerateOutput{Text: "ego is broken"}, nil
-		})
-	e.OnActivity(leaderActs.Remember, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	var asked RCARequest
-	e.OnWorkflow(RCAWorkflow, mock.Anything, mock.Anything).Return(
-		func(_ workflow.Context, r RCARequest) (Report, error) { asked = r; return Report{}, nil })
-	e.RegisterDelayedCallback(func() {
-		e.SignalWorkflow(SignalObservations, []Observation{{Kind: "event", Namespace: "ego", Object: "HelmChart/ego-ego", Reason: "ChartPullError"}})
-	}, 0)
-
-	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: time.Second, MaxWait: time.Minute, MinGap: time.Minute, Escalate: true})
-
-	require.NoError(t, e.GetWorkflowError())
-	var r Report
-	require.NoError(t, e.GetWorkflowResult(&r))
-	require.Equal(t, "rca-auto-ego-helmrelease-ego", r.Started)
-	require.Equal(t, "chart not found", asked.Subject)
-	require.True(t, asked.Watch)
-}
-
-func TestWatchSuspendsBetweenChecksUntilResolved(t *testing.T) {
-	e := env(t)
-	spawns(e)
-	e.OnActivity(leaderActs.Suspend, mock.Anything, mock.Anything).Return(nil)
-	checks := 0
-	e.OnActivity(agentActs.Generate, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, in GenerateInput) (GenerateOutput, error) {
-			if in.Decide == DecideVerdict {
-				checks++
-				return decision(DecideVerdict, map[string]any{"resolved": checks == 3, "summary": "looked"}), nil
-			}
-			return GenerateOutput{Text: "looked"}, nil
-		})
-	e.OnActivity(leaderActs.Remember, mock.Anything, KindWatch, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-
-	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Every: 5 * time.Minute, For: time.Hour})
-
-	require.NoError(t, e.GetWorkflowError())
-	var r Report
-	require.NoError(t, e.GetWorkflowResult(&r))
-	require.Contains(t, r.Text, "resolved")
-	require.Equal(t, 3, checks)
-	e.AssertNumberOfCalls(t, "Suspend", 2)
-	e.AssertNumberOfCalls(t, "Remove", 1)
-}
-
-func TestWatchStopsOnSignalWithoutStartingAnAgent(t *testing.T) {
-	e := env(t)
-	e.OnActivity(leaderActs.Remember, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalWatch, WatchControl{Stop: true}) }, time.Minute)
-
-	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x"})
-
-	var r Report
-	require.NoError(t, e.GetWorkflowResult(&r))
-	require.Contains(t, r.Text, "stopped")
-	e.AssertNotCalled(t, "Spawn", mock.Anything, mock.Anything)
-}
-
-func TestDecisionForcesTheTool(t *testing.T) {
-	var s testsuite.WorkflowTestSuite
-	ae := s.NewTestActivityEnvironment()
-	m := &seenLLM{}
-	acts := &AgentActivities{LLM: m, Model: "m"}
-	ae.RegisterActivity(acts)
-
-	_, err := ae.ExecuteActivity(acts.Generate, GenerateInput{Decide: DecideVerdict, WithTools: true})
-
-	require.NoError(t, err)
-	require.Equal(t, DecideVerdict, m.req.ForceTool)
-	require.Len(t, m.req.Tools, 1)
-}
-
 func TestToolSchemasBuild(t *testing.T) {
-	specs := (&Leader{}).Tools(nil).Specs()
-	require.Len(t, specs, 4)
+	require.Len(t, (&Leader{}).Tools(nil).Specs(), 4)
 	_, err := (&Leader{}).Tools(nil).Call(context.Background(), "start_rca", map[string]any{"subject": "x"})
 	require.ErrorIs(t, err, ErrNotReady)
 }

@@ -36,14 +36,14 @@ const (
 	toolReasonNow = "run_reasoning"
 )
 
-// runner adds the leader's tools to another runner's.
-type runner struct {
+// leaderTools adds the leader's tools to another runner's.
+type leaderTools struct {
 	l    *Leader
 	next mcpserver.ToolRunner
 }
 
 // Tools returns next with the leader's tools added; next may be nil.
-func (l *Leader) Tools(next mcpserver.ToolRunner) mcpserver.ToolRunner { return runner{l, next} }
+func (l *Leader) Tools(next mcpserver.ToolRunner) mcpserver.ToolRunner { return leaderTools{l, next} }
 
 func schema[T any]() *jsonschema.Schema {
 	s, err := jsonschema.For[T](nil)
@@ -54,13 +54,13 @@ func schema[T any]() *jsonschema.Schema {
 }
 
 // Specs implements mcpserver.ToolRunner.
-func (r runner) Specs() []mcpserver.ToolSpec {
+func (r leaderTools) Specs() []mcpserver.ToolSpec {
 	var out []mcpserver.ToolSpec
 	if r.next != nil {
 		out = r.next.Specs()
 	}
 	return append(out,
-		mcpserver.ToolSpec{Name: toolStartRCA, Description: "Start a root cause analysis by a sub-agent. Returns its id and first hypothesis; the full report comes later.", InputSchema: schema[rcaArgs]()},
+		mcpserver.ToolSpec{Name: toolStartRCA, Description: "Start a root cause analysis by a spot. Returns its id and first hypothesis; the full report comes later.", InputSchema: schema[rcaArgs]()},
 		mcpserver.ToolSpec{Name: toolGetRun, Description: "Where an investigation or watch is: state, hypothesis, report, checks.", InputSchema: schema[idArgs]()},
 		mcpserver.ToolSpec{Name: toolWatch, Description: "Stop a watch or change how often it checks.", InputSchema: schema[watchArgs]()},
 		mcpserver.ToolSpec{Name: toolReasonNow, Description: "Run the routine reasoning pass now.", InputSchema: schema[noArgs]()},
@@ -68,7 +68,7 @@ func (r runner) Specs() []mcpserver.ToolSpec {
 }
 
 // Call implements mcpserver.ToolRunner.
-func (r runner) Call(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
+func (r leaderTools) Call(ctx context.Context, name string, args map[string]any) (map[string]any, error) {
 	str := func(k string) string { s, _ := args[k].(string); return s }
 	flag := func(k string) bool { b, _ := args[k].(bool); return b }
 	switch name {

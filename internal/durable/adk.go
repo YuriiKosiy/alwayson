@@ -1,0 +1,111 @@
+package durable
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"go.temporal.io/googleadk"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
+)
+
+const (
+	defaultMaxSteps = 12
+	maxToolResult   = 6000 // bytes of one tool result the model is given
+)
+
+// adkAgent is one ADK agent run inside a workflow. Its model calls are Temporal
+// activities on the workflow's own task queue.
+type adkAgent struct {
+	name        string
+	instruction string // ADK reads {x} in it as a state variable: no braces
+	model       string
+	goal        string
+	tools       []tool.Tool
+	toolsets    []tool.Toolset
+	maxCalls    int
+	progress    func(note string) // told before every model call and tool call
+}
+
+func (a adkAgent) run(ctx workflow.Context) (string, error) {
+	if a.maxCalls <= 0 {
+		a.maxCalls = defaultMaxSteps
+	}
+	if a.progress == nil {
+		a.progress = func(string) {}
+	}
+	calls := 0
+	root, err := llmagent.New(llmagent.Config{
+		Name:        a.name,
+		Description: a.name,
+		Instruction: a.instruction,
+		Model: googleadk.NewModel(a.model, googleadk.WithModelActivityOptions(workflow.ActivityOptions{
+			StartToCloseTimeout: 3 * time.Minute,
+			HeartbeatTimeout:    30 * time.Second,
+			RetryPolicy: &temporal.RetryPolicy{
+				InitialInterval:    5 * time.Second,
+				BackoffCoefficient: 2,
+				MaximumInterval:    30 * time.Second,
+				MaximumAttempts:    4, // every model attempt costs money
+			},
+		})),
+		Tools:    a.tools,
+		Toolsets: a.toolsets,
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+			calls++
+			a.progress(fmt.Sprintf("model call %d", calls))
+			if calls == a.maxCalls && req.Config != nil {
+				req.Config.Tools = nil // the last call must answer
+			}
+			if calls > a.maxCalls {
+				return &model.LLMResponse{Content: genai.NewContentFromText("Stopped at the step limit.", genai.RoleModel)}, nil
+			}
+			return nil, nil
+		}},
+		AfterToolCallbacks: []llmagent.AfterToolCallback{func(_ agent.Context, t tool.Tool, _, result map[string]any, err error) (map[string]any, error) {
+			a.progress("tool " + t.Name())
+			if s := toJSON(result); err == nil && len(s) > maxToolResult {
+				return map[string]any{"truncated": true, "text": truncate(s, maxToolResult)}, nil
+			}
+			return nil, nil
+		}},
+		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{func(_ agent.Context, _ tool.Tool, _ map[string]any, err error) (map[string]any, error) {
+			return map[string]any{"error": truncate(err.Error(), 1000)}, nil
+		}},
+	})
+	if err != nil {
+		return "", err
+	}
+	r, err := runner.New(runner.Config{AppName: "alwayson", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true})
+	if err != nil {
+		return "", err
+	}
+	var answer string
+	msg := genai.NewContentFromText(a.goal, genai.RoleUser)
+	for ev, err := range r.Run(googleadk.NewContext(ctx), "alwayson", workflow.GetInfo(ctx).WorkflowExecution.ID, msg, agent.RunConfig{}) {
+		if err != nil {
+			return "", err
+		}
+		if ev == nil || ev.Content == nil || ev.Content.Role != genai.RoleModel {
+			continue
+		}
+		var b strings.Builder
+		for _, p := range ev.Content.Parts {
+			if p != nil && !p.Thought {
+				b.WriteString(p.Text)
+			}
+		}
+		if s := strings.TrimSpace(b.String()); s != "" {
+			answer = s
+		}
+	}
+	return answer, nil
+}

@@ -1,29 +1,34 @@
-// Package durable runs alwayson's loops on Temporal. The leader (the always-on
-// alwayson) sees the cluster's events and decides when to start work; the work
-// runs in sub-agents, each an AX Task on Agent Substrate with its own task
-// queue. Every model call and every tool call is one activity, so a sub-agent
-// that is suspended, killed or restarted resumes from its last finished step.
+// Package durable runs alwayson's loops on Temporal, with ADK agents.
 //
-//   - reflection: started by events (Signal with Start, event accumulator)
-//   - reasoning: started by a Temporal Schedule
-//   - RCA: started on demand, or by a reflection that decides one is needed;
-//     its first hypothesis comes back early (Update)
-//   - watch: the long-running one, after an RCA: durable timers between checks,
-//     the sub-agent suspended while it waits
+// The leader (the always-on alwayson) sees the cluster's events, reads what
+// x-ray remembers and what is already running, and decides. The work is done by
+// spots: each is an AX Task on Agent Substrate that runs an ADK agent as a
+// Temporal workflow on its own task queue. Every model and tool call is in that
+// workflow's history, so a spot that restarts continues from its last finished
+// call, with or without the leader.
+//
+//   - reflection: started by events; the leader decides (Signal with Start)
+//   - reasoning: started by a Temporal Schedule; a spot reviews
+//   - RCA: on demand or by the leader's decision; the first hypothesis comes
+//     back early (Update)
+//   - watch: the long-running one: durable timers, the spot suspended between
+//     checks
 package durable
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
-
-	"github.com/triageagent-dev/alwayson/internal/llm"
+	"unicode/utf8"
 )
 
-// Names shared by the leader, the sub-agents and the clients.
+// Names shared by the leader, the spots and the clients.
 const (
 	LeaderQueue        = "alwayson-leader"
 	ReasoningSchedule  = "alwayson-reasoning"
+	SpotWorkflowName   = "SpotWorkflow"
 	SignalObservations = "observations"
+	SignalProgress     = "progress"
 	SignalWatch        = "watch"
 	QueryStatus        = "status"
 	UpdateHypothesis   = "first_hypothesis"
@@ -37,49 +42,34 @@ const (
 	KindWatch      = "watch"
 )
 
-// Turn is llm.Turn in a form that survives Temporal's JSON: the provider's own
-// model content (Gemini thought signatures) is carried as raw JSON.
-type Turn struct {
-	Role    string
-	Text    string           `json:",omitempty"`
-	Calls   []llm.ToolCall   `json:",omitempty"`
-	Results []llm.ToolResult `json:",omitempty"`
-	Raw     json.RawMessage  `json:",omitempty"`
+// SpotInput is one task for a spot.
+type SpotInput struct {
+	Kind     string
+	Goal     string
+	Model    string
+	MaxCalls int
 }
 
-// GenerateInput is one model turn run by a sub-agent.
-type GenerateInput struct {
-	System    string
-	Turns     []Turn
-	WithTools bool   // offer the sub-agent's tools to the model
-	Decide    string // set: the model must answer by calling this decision
+// SpotResult is what a spot brings back.
+type SpotResult struct {
+	Text     string
+	Resolved bool   // a watch's verdict
+	Summary  string // what a watch saw
 }
 
-// Decisions a model is made to answer with.
-const (
-	DecideEscalate = "escalate"
-	DecideVerdict  = "verdict"
-)
+// Progress is what a spot tells the leader while it works.
+type Progress struct {
+	Note       string
+	Hypothesis bool
+}
 
-// Escalation is a reflection's decision about starting an RCA.
+// Escalation is the leader's decision about starting an RCA.
 type Escalation struct {
-	Escalate  bool   `json:"escalate"`
-	Namespace string `json:"namespace"`
-	Object    string `json:"object"` // Kind/name, so one problem is one RCA
-	Subject   string `json:"subject"`
-}
-
-// Verdict is a watch's decision after a check.
-type Verdict struct {
-	Resolved bool   `json:"resolved"`
-	Summary  string `json:"summary"`
-}
-
-// GenerateOutput is the model's reply.
-type GenerateOutput struct {
-	Text  string
-	Calls []llm.ToolCall
-	Raw   json.RawMessage
+	Escalate  bool   `json:"escalate" jsonschema:"true to start a root cause analysis"`
+	Namespace string `json:"namespace" jsonschema:"namespace of the broken object"`
+	Object    string `json:"object" jsonschema:"Kind/name of the broken object"`
+	Subject   string `json:"subject" jsonschema:"the problem in one sentence"`
+	Reason    string `json:"reason" jsonschema:"why, in one or two sentences"`
 }
 
 // Observation is a cluster event or issue change that may be worth a look.
@@ -91,7 +81,7 @@ type Observation struct {
 	Message   string
 }
 
-// Step is one thing a sub-agent did, for the status query.
+// Step is one thing a spot reported, for the status query.
 type Step struct {
 	Do    string
 	Error string `json:",omitempty"`
@@ -122,6 +112,7 @@ type Report struct {
 type RCARequest struct {
 	Subject   string
 	Namespace string
+	Model     string
 	MaxSteps  int
 	Watch     bool          // keep watching after the report
 	Every     time.Duration // time between checks
@@ -133,6 +124,7 @@ type WatchInput struct {
 	Subject   string
 	Namespace string
 	Report    string // what the RCA found
+	Model     string
 	Every     time.Duration
 	For       time.Duration
 	MaxSteps  int
@@ -144,11 +136,12 @@ type WatchControl struct {
 	Every time.Duration
 }
 
-// ReflectionInput configures one accumulate-then-reflect run.
+// ReflectionInput configures one accumulate-then-decide run.
 type ReflectionInput struct {
-	Quiet    time.Duration // run after this long without a new observation
-	MaxWait  time.Duration // run at the latest this long after the first one
-	MinGap   time.Duration // no second run sooner than this
+	Quiet    time.Duration // decide after this long without a new observation
+	MaxWait  time.Duration // decide at the latest this long after the first one
+	MinGap   time.Duration // no second decision sooner than this
+	Model    string
 	MaxSteps int
 	Pending  []Observation
 	Escalate bool          // may start an RCA
@@ -158,5 +151,24 @@ type ReflectionInput struct {
 
 // ReasoningInput configures one scheduled pass.
 type ReasoningInput struct {
+	Model    string
 	MaxSteps int
+}
+
+func toJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return string(b)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }

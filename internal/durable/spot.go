@@ -1,0 +1,164 @@
+package durable
+
+import (
+	"context"
+	"fmt"
+
+	"go.temporal.io/googleadk"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/mcptoolset"
+
+	mcpclient "github.com/triageagent-dev/alwayson/internal/mcp/client"
+	mcpserver "github.com/triageagent-dev/alwayson/internal/mcp/server"
+)
+
+const spotSystem = "You are a spot: a worker of alwayson, a read-only Kubernetes triage agent. " +
+	"Use your tools to look at the cluster and at x-ray memory; never guess a fact you can read. " +
+	"You cannot change anything. Report milestones to your leader with report_progress as you go. " +
+	"Answer in plain, short text: what is wrong, the evidence, and what a person should do next. " +
+	"Say so when you do not know. "
+
+var tasks = map[string]string{
+	KindRCA: "Task: find the root cause of the problem you are given. Early on, give your first hypothesis " +
+		"with report_progress and hypothesis=true, then check it.",
+	KindReasoning: "Task: routine review of the cluster's current state. Report only what needs attention.",
+	KindWatch:     "Task: check whether a known problem is still there, then state your finding with report_verdict.",
+}
+
+type progressArgs struct {
+	Note       string `json:"note" jsonschema:"what you found or are doing, in one or two sentences"`
+	Hypothesis bool   `json:"hypothesis,omitempty" jsonschema:"true when the note is your hypothesis for the cause"`
+}
+
+type verdictArgs struct {
+	Resolved bool   `json:"resolved" jsonschema:"true when the problem is gone"`
+	Summary  string `json:"summary" jsonschema:"what you see now, in one or two sentences"`
+}
+
+// spotHost holds what this spot was started with: its MCP servers and the tools
+// each may offer. It must not change between a restart and the replay.
+type spotHost struct {
+	servers []string
+	allow   map[string][]string
+}
+
+// Run is one task: an ADK agent as a workflow.
+func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
+	var res SpotResult
+	st := Status{State: "working", Agent: workflow.GetInfo(ctx).TaskQueueName}
+	if err := workflow.SetQueryHandler(ctx, QueryStatus, func() (Status, error) { return st, nil }); err != nil {
+		return res, err
+	}
+	tell := func(p Progress) {
+		if parent := workflow.GetInfo(ctx).ParentWorkflowExecution; parent != nil {
+			// Not waited for: a leader that is away must not hold up the work.
+			workflow.SignalExternalWorkflow(ctx, parent.ID, parent.RunID, SignalProgress, p)
+		}
+	}
+	note := func(s string) {
+		st.Steps = append(st.Steps, Step{Do: s})
+		tell(Progress{Note: s})
+	}
+
+	progress, err := functiontool.New(functiontool.Config{Name: "report_progress", Description: "Tell your leader a milestone."},
+		func(_ agent.Context, a progressArgs) (map[string]any, error) {
+			st.Steps = append(st.Steps, Step{Do: a.Note})
+			if a.Hypothesis {
+				st.Hypothesis = a.Note
+			}
+			tell(Progress{Note: a.Note, Hypothesis: a.Hypothesis})
+			return map[string]any{"ok": true}, nil
+		})
+	if err != nil {
+		return res, err
+	}
+	tools := []tool.Tool{progress}
+	if in.Kind == KindWatch {
+		verdict, err := functiontool.New(functiontool.Config{Name: "report_verdict", Description: "State whether the watched problem is gone."},
+			func(_ agent.Context, a verdictArgs) (map[string]any, error) {
+				res.Resolved, res.Summary = a.Resolved, a.Summary
+				return map[string]any{"ok": true}, nil
+			})
+		if err != nil {
+			return res, err
+		}
+		tools = append(tools, verdict)
+	}
+	var toolsets []tool.Toolset
+	for _, name := range h.servers {
+		patterns := h.allow[name]
+		toolsets = append(toolsets, googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{
+			Name:       name,
+			ToolFilter: func(_ agent.ReadonlyContext, t tool.Tool) bool { return mcpserver.ToolAllowed(patterns, t.Name()) },
+		}))
+	}
+
+	text, err := adkAgent{
+		name: "spot", instruction: spotSystem + tasks[in.Kind], model: in.Model, goal: in.Goal,
+		tools: tools, toolsets: toolsets, maxCalls: in.MaxCalls, progress: note,
+	}.run(ctx)
+	if err != nil {
+		st.State = "failed"
+		return res, err
+	}
+	res.Text = text
+	if res.Summary == "" {
+		res.Summary = text
+	}
+	st.State, st.Report = "done", text
+	return res, nil
+}
+
+// SpotConfig is what a spot works with.
+type SpotConfig struct {
+	Servers []mcpclient.ServerSpec
+	Allow   map[string][]string // per server; a server without an entry offers nothing
+}
+
+// RunSpot serves the spot's own task queue until ctx ends: its ADK workflow and
+// the model and tool activities of that workflow.
+func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
+	host := &spotHost{allow: cfg.Allow}
+	factories := map[string]googleadk.MCPFactory{}
+	for _, spec := range cfg.Servers {
+		if len(cfg.Allow[spec.Name]) == 0 {
+			continue
+		}
+		host.servers = append(host.servers, spec.Name)
+		factories[spec.Name] = func(context.Context) (tool.Toolset, error) {
+			t, err := mcpclient.Transport(spec)
+			if err != nil {
+				return nil, fmt.Errorf("mcp server %s: %w", spec.Name, err)
+			}
+			return mcptoolset.New(mcptoolset.Config{Transport: t})
+		}
+	}
+	// The model is built from GEMINI_API_KEY; in a spot that is a placeholder
+	// the egress gateway replaces.
+	plugin, err := googleadk.NewPlugin(googleadk.Config{MCPToolsets: factories})
+	if err != nil {
+		return err
+	}
+	c, err := dial(ctx, o)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	w := worker.New(c, o.AgentQueue, worker.Options{
+		Plugins:                            []worker.Plugin{plugin},
+		MaxConcurrentActivityExecutionSize: 4,
+		TaskQueueActivitiesPerSecond:       2,
+	})
+	w.RegisterWorkflowWithOptions(host.Run, workflow.RegisterOptions{Name: SpotWorkflowName})
+	if err := w.Start(); err != nil {
+		return err
+	}
+	defer w.Stop()
+	o.Log.Info().Str("component", "durable").Str("taskQueue", o.AgentQueue).Str("temporal", o.Address).Strs("mcp", host.servers).Msg("spot started")
+	<-ctx.Done()
+	return nil
+}

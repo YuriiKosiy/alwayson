@@ -13,6 +13,8 @@ import (
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
@@ -23,18 +25,76 @@ const reflectionID = "alwayson-reflection"
 // LeaderDeps are what the leader gives the workflows.
 type LeaderDeps struct {
 	Remember func(ctx context.Context, text, title, typ, about, ttl string, extra map[string]string) error
-	Snapshot func() string // open issues and recent warnings; empty: nothing to review
+	Snapshot func() string                                             // open issues and recent warnings; empty: nothing to review
+	Recall   func(ctx context.Context, query string) ([]string, error) // x-ray memory
 	// Runner runs the ax CLI; tests replace it.
 	Runner func(ctx context.Context, args ...string) (string, error)
 }
 
-// LeaderActivities run in the always-on process: sub-agent lifecycle, memory.
+// LeaderActivities run in the always-on process: spot lifecycle, memory and
+// what the leader knows.
 type LeaderActivities struct {
-	o    Options
-	deps LeaderDeps
+	o      Options
+	deps   LeaderDeps
+	client client.Client
 }
 
-// Spawn creates the sub-agent's AX Task if it is not there and resumes it.
+// Awareness is what the leader decides on: the observations, what x-ray
+// remembers about them and what is running in Temporal.
+func (a *LeaderActivities) Awareness(ctx context.Context, obs []Observation) (string, error) {
+	var b strings.Builder
+	b.WriteString("New observations:\n")
+	var query []string
+	for _, o := range obs {
+		fmt.Fprintf(&b, "- %s %s/%s %s: %s\n", o.Kind, o.Namespace, o.Object, o.Reason, o.Message)
+		if len(query) < 8 {
+			query = append(query, o.Namespace+" "+o.Object+" "+o.Reason)
+		}
+	}
+	b.WriteString("\nWhat x-ray memory knows:\n")
+	if a.deps.Recall == nil {
+		b.WriteString("(x-ray is not connected)\n")
+	} else if notes, err := a.deps.Recall(ctx, strings.Join(query, "; ")); err != nil {
+		fmt.Fprintf(&b, "(recall failed: %s)\n", truncate(err.Error(), 200))
+	} else if len(notes) == 0 {
+		b.WriteString("(nothing)\n")
+	} else {
+		for _, n := range notes {
+			fmt.Fprintf(&b, "- %s\n", truncate(strings.ReplaceAll(n, "\n", " "), 600))
+		}
+	}
+	b.WriteString("\nAlready being worked on:\n")
+	b.WriteString(a.running(ctx))
+	return truncate(b.String(), 12000), nil
+}
+
+// running lists the open investigations and watches with how far they are.
+func (a *LeaderActivities) running(ctx context.Context) string {
+	if a.client == nil {
+		return "(unknown)\n"
+	}
+	res, err := a.client.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+		Query: "ExecutionStatus='Running' AND (WorkflowType='RCAWorkflow' OR WorkflowType='WatchWorkflow')", PageSize: 20,
+	})
+	if err != nil {
+		return "(unknown: " + truncate(err.Error(), 200) + ")\n"
+	}
+	var b strings.Builder
+	for _, e := range res.Executions {
+		id := e.GetExecution().GetWorkflowId()
+		var st Status
+		if v, err := a.client.QueryWorkflow(ctx, id, "", QueryStatus); err == nil {
+			_ = v.Get(&st)
+		}
+		fmt.Fprintf(&b, "- %s: %s %s\n", id, st.State, truncate(st.Hypothesis, 200))
+	}
+	if b.Len() == 0 {
+		return "(nothing)\n"
+	}
+	return b.String()
+}
+
+// Spawn creates the spot's AX Task if it is not there and resumes it.
 func (a *LeaderActivities) Spawn(ctx context.Context, name string) error {
 	if _, err := a.deps.Runner(ctx, "get", "task", name); err != nil {
 		manifest, err := a.manifest(name)
@@ -61,7 +121,7 @@ func (a *LeaderActivities) Spawn(ctx context.Context, name string) error {
 	return nil
 }
 
-// Suspend checkpoints a sub-agent and frees its worker until Spawn resumes it.
+// Suspend checkpoints a spot and frees its worker until Spawn resumes it.
 func (a *LeaderActivities) Suspend(ctx context.Context, name string) error {
 	out, err := a.deps.Runner(ctx, "suspend", "task", name)
 	if err != nil && !strings.Contains(strings.ToLower(out), "suspended") {
@@ -70,7 +130,7 @@ func (a *LeaderActivities) Suspend(ctx context.Context, name string) error {
 	return nil
 }
 
-// Remove deletes the sub-agent's task. A task that is gone is fine.
+// Remove deletes the spot's task. A task that is gone is fine.
 func (a *LeaderActivities) Remove(ctx context.Context, name string) error {
 	out, err := a.deps.Runner(ctx, "delete", "task", name)
 	if err != nil && !strings.Contains(strings.ToLower(out), "notfound") && !strings.Contains(strings.ToLower(out), "not found") {
@@ -149,12 +209,18 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 			return
 		}
 		defer c.Close()
-		w := worker.New(c, LeaderQueue, worker.Options{})
+		// The leader's own ADK agent; the model is built from GEMINI_API_KEY.
+		plugin, err := googleadk.NewPlugin(googleadk.Config{})
+		if err != nil {
+			o.Log.Error().Err(err).Str("component", "durable").Msg("leader agent not set up")
+			return
+		}
+		w := worker.New(c, LeaderQueue, worker.Options{Plugins: []worker.Plugin{plugin}})
 		w.RegisterWorkflow(RCAWorkflow)
 		w.RegisterWorkflow(ReflectionWorkflow)
 		w.RegisterWorkflow(ReasoningWorkflow)
 		w.RegisterWorkflow(WatchWorkflow)
-		w.RegisterActivity(&LeaderActivities{o: o, deps: deps})
+		w.RegisterActivity(&LeaderActivities{o: o, deps: deps, client: c})
 		if err := w.Start(); err != nil {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("leader worker not started")
 			return
@@ -188,7 +254,7 @@ func (l *Leader) ensureSchedule(ctx context.Context, c client.Client) error {
 		Action: &client.ScheduleWorkflowAction{
 			ID:        "alwayson-reasoning",
 			Workflow:  ReasoningWorkflow,
-			Args:      []any{ReasoningInput{MaxSteps: l.o.MaxSteps}},
+			Args:      []any{ReasoningInput{Model: l.o.Model, MaxSteps: l.o.MaxSteps}},
 			TaskQueue: LeaderQueue,
 		},
 	})
@@ -223,6 +289,7 @@ func (l *Leader) feed(ctx context.Context, c client.Client) {
 			flush = nil
 			_, err := c.SignalWithStartWorkflow(ctx, reflectionID, SignalObservations, batch,
 				client.StartWorkflowOptions{ID: reflectionID, TaskQueue: LeaderQueue}, ReflectionWorkflow, ReflectionInput{
+					Model: l.o.Model,
 					Quiet: l.o.ReflectionQuiet, MaxWait: l.o.ReflectionMaxWait, MinGap: l.o.ReflectionMinGap, MaxSteps: l.o.MaxSteps,
 					Escalate: l.o.Escalate, Every: l.o.WatchEvery, For: l.o.WatchFor,
 				})
@@ -254,6 +321,7 @@ func (l *Leader) StartRCA(ctx context.Context, req RCARequest) (string, error) {
 	if req.MaxSteps <= 0 || req.MaxSteps > l.o.MaxSteps {
 		req.MaxSteps = l.o.MaxSteps
 	}
+	req.Model = l.o.Model
 	if req.Every <= 0 {
 		req.Every = l.o.WatchEvery
 	}

@@ -138,21 +138,12 @@ func run() error {
 		workspace = cluster.Context
 	}
 	durableOpts.Log = log
+	durableOpts.Model = cfg.ReflectionModel
 
 	if durableOpts.AgentQueue != "" {
-		if gem == nil {
-			return errors.New("--temporal-agent-queue needs --gemini")
-		}
-		return subAgent(ctx, durableOpts, &durable.AgentActivities{
-			LLM:   llm.Gemini{Client: gem, Timeout: cfg.ReflectionCallTimeout, Log: log, Name: "subagent"},
-			Model: cfg.ReflectionModel,
-			Tools: mcpserver.NewGateway(nil, mcpMgr, mcpserver.GatewayOptions{
-				AllowTools:  cfg.AllowToolsFor(),
-				AllowOwners: []string{"triageagent-dev"},
-				KubeContext: cluster.Context,
-				Log:         log,
-			}),
-		})
+		// A spot: an ADK agent on its own task queue, with its own MCP clients.
+		allow := cfg.AllowToolsFor()
+		return durable.RunSpot(ctx, durableOpts, durable.SpotConfig{Servers: cfg.MCPClientSpecs(), Allow: allow})
 	}
 
 	store := issue.NewStore()
@@ -300,6 +291,7 @@ func run() error {
 		deps := durable.LeaderDeps{Snapshot: func() string { return snapshot(store, evbuf) }}
 		if xr != nil {
 			deps.Remember = xr.Remember
+			deps.Recall = recallNotes(xr)
 		}
 		leader = durable.StartLeader(ctx, durableOpts, deps)
 		observeIssues(store, leader)

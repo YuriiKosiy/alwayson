@@ -14,7 +14,7 @@ import (
 )
 
 // APIKeyEnv holds the Temporal API key, when the address wants one. In a
-// sub-agent the value is a placeholder: the egress gateway puts the key in.
+// spot the value is a placeholder: the egress gateway puts the key in.
 const APIKeyEnv = "TEMPORAL_API_KEY"
 
 // Options are the flags of the durable loops.
@@ -22,10 +22,10 @@ type Options struct {
 	Address    string
 	TLS        bool
 	KeyHeader  string
-	AgentQueue string // set: run as a sub-agent on this task queue
+	AgentQueue string // set: run as a spot on this task queue
 
-	TaskTemplate string // AX objects for one sub-agent
-	KubeToken    string // file with the token a sub-agent reads the cluster with
+	TaskTemplate string // AX objects for one spot
+	KubeToken    string // file with the token a spot reads the cluster with
 	KubeCA       string // file with the cluster CA
 
 	ReasoningInterval time.Duration
@@ -33,6 +33,7 @@ type Options struct {
 	ReflectionMaxWait time.Duration
 	ReflectionMinGap  time.Duration
 	MaxSteps          int
+	Model             string
 	Escalate          bool
 	WatchEvery        time.Duration
 	WatchFor          time.Duration
@@ -45,10 +46,10 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.Address, "temporal-address", "", "Temporal frontend host:port; set it to run reflection, reasoning and RCA as durable workflows")
 	fs.BoolVar(&o.TLS, "temporal-tls", false, "use TLS to Temporal")
 	fs.StringVar(&o.KeyHeader, "temporal-key-header", "authorization", "header carrying "+APIKeyEnv+" (authorization is sent as a Bearer token)")
-	fs.StringVar(&o.AgentQueue, "temporal-agent-queue", "", "run as a sub-agent: serve model and tool activities on this task queue and nothing else")
-	fs.StringVar(&o.TaskTemplate, "agent-task-template", "", "file with the AX objects of one sub-agent; __NAME__, __KUBE_TOKEN__ and __KUBE_CA_DATA__ are filled in")
-	fs.StringVar(&o.KubeToken, "agent-kube-token", "", "file with the ServiceAccount token given to sub-agents")
-	fs.StringVar(&o.KubeCA, "agent-kube-ca", "", "file with the cluster CA given to sub-agents")
+	fs.StringVar(&o.AgentQueue, "temporal-agent-queue", "", "run as a spot: serve model and tool activities on this task queue and nothing else")
+	fs.StringVar(&o.TaskTemplate, "agent-task-template", "", "file with the AX objects of one spot; __NAME__, __KUBE_TOKEN__ and __KUBE_CA_DATA__ are filled in")
+	fs.StringVar(&o.KubeToken, "agent-kube-token", "", "file with the ServiceAccount token given to spots")
+	fs.StringVar(&o.KubeCA, "agent-kube-ca", "", "file with the cluster CA given to spots")
 	fs.DurationVar(&o.ReasoningInterval, "reasoning-interval", 30*time.Minute, "how often the routine reasoning pass runs; 0 turns it off")
 	fs.DurationVar(&o.ReflectionQuiet, "observe-quiet", 45*time.Second, "reflect after this long without a new observation")
 	fs.DurationVar(&o.ReflectionMaxWait, "observe-max-wait", 5*time.Minute, "reflect at the latest this long after the first observation")
@@ -56,7 +57,7 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&o.Escalate, "observe-escalate", true, "let a reflection start an RCA for a problem that is still breaking something")
 	fs.DurationVar(&o.WatchEvery, "watch-every", defaultWatchEvery, "time between two checks of a watch")
 	fs.DurationVar(&o.WatchFor, "watch-for", defaultWatchFor, "longest a watch runs")
-	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model turns one investigation may take")
+	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model calls one spot task may make")
 }
 
 // dial connects, and keeps trying until ctx ends: Temporal may start later.

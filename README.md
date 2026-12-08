@@ -6,23 +6,23 @@ It watches `events.k8s.io/v1` Events, matches them to services in an x-ray servi
 
 Configuration is flags-only. Logs go through [zerolog](https://github.com/rs/zerolog).
 
-## Durable loops (Temporal)
+## Durable loops (Temporal and ADK)
 
-With `--temporal-address` the leader runs its loops as Temporal workflows. The
-work happens in sub-agents: one AX Task per run, each with its own task queue,
-where every model call and tool call is one activity.
+With `--temporal-address` alwayson is the **leader**: it sees events, reads what
+x-ray remembers and what is already running, and decides with an ADK agent. The
+work is done by **spots**, one AX Task per job, each running an ADK agent as a
+Temporal workflow on its own task queue
+([Temporal's ADK integration](https://docs.temporal.io/develop/go/integrations/google-adk)).
+Every model and tool call is in that workflow's history: a spot that restarts
+continues from its last finished call, with or without the leader. The spot
+signals its progress; the leader wakes a spot that goes quiet.
 
-| Loop | Started by | Patterns |
-|---|---|---|
-| Reflection | Warning events and issue changes | Signal with Start, event accumulator, Continue-As-New |
-| Reasoning | a Temporal Schedule (`--reasoning-interval`) | schedule, overlap skip |
-| RCA | on demand (HTTP, chat, voice, MCP), or a reflection's decision | early return (Update), fan-out, heartbeats, worker-specific task queue, child workflow |
-| Watch (long-running) | an RCA with `watch` | updatable timer, signals; the sub-agent is suspended between checks |
-
-The leader decides: after reflecting, the model must answer with an `escalate`
-decision, and a yes starts `rca-auto-<namespace>-<object>`, which stays open
-while its watch runs, so one problem is investigated once. Chat, voice and MCP
-clients get `start_rca`, `get_investigation`, `control_watch`, `run_reasoning`.
+| Loop | Started by | Done by | Patterns |
+|---|---|---|---|
+| Reflection | Warning events and issue changes | the leader decides | Signal with Start, event accumulator, Continue-As-New |
+| Reasoning | a Temporal Schedule (`--reasoning-interval`) | a spot | schedule, overlap skip |
+| RCA | on demand (HTTP, chat, voice, MCP), or the leader's decision | a spot | child workflow on the spot's queue, early return (Update) |
+| Watch (long-running) | an RCA with `watch` | a spot, suspended between checks | updatable timer, signals |
 
 ```
 curl -X POST localhost:8090/api/durable/rca -H 'Content-Type: application/json' \
