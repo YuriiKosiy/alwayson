@@ -13,6 +13,7 @@ import (
 type rcaArgs struct {
 	Subject   string `json:"subject" jsonschema:"what is broken, in one sentence"`
 	Namespace string `json:"namespace,omitempty" jsonschema:"namespace of the broken object"`
+	Object    string `json:"object,omitempty" jsonschema:"Kind/name of the broken object, when known"`
 	Watch     bool   `json:"watch,omitempty" jsonschema:"keep checking after the report until the problem is gone"`
 }
 
@@ -73,7 +74,7 @@ func (r leaderTools) Call(ctx context.Context, name string, args map[string]any)
 	flag := func(k string) bool { b, _ := args[k].(bool); return b }
 	switch name {
 	case toolStartRCA:
-		id, err := r.l.StartRCA(ctx, RCARequest{Subject: str("subject"), Namespace: str("namespace"), Watch: flag("watch")})
+		id, err := r.l.StartRCA(ctx, RCARequest{Subject: str("subject"), Namespace: str("namespace"), Object: str("object"), Watch: flag("watch")})
 		if err != nil {
 			return nil, err
 		}

@@ -80,6 +80,9 @@ func (s *stubs) Awareness(context.Context, []Observation) (string, error) {
 }
 func (s *stubs) OpenRoom(context.Context, string, string) (string, error) { return "!room", nil }
 func (s *stubs) Post(context.Context, string, string, string) error       { return nil }
+func (s *stubs) Check(context.Context, string, string) (Health, error) {
+	return Health{Known: true, Healthy: true, Detail: "made up"}, nil
+}
 
 func TestRecordHistories(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)

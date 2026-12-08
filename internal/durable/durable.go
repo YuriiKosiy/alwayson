@@ -114,6 +114,7 @@ type Report struct {
 type RCARequest struct {
 	Subject   string
 	Namespace string
+	Object    string // Kind/name, when known: a watch checks it
 	Model     string
 	MaxSteps  int
 	Watch     bool          // keep watching after the report
@@ -126,6 +127,7 @@ type RCARequest struct {
 type WatchInput struct {
 	Subject   string
 	Namespace string
+	Object    string
 	Report    string // what the RCA found
 	Room      string
 	Model     string

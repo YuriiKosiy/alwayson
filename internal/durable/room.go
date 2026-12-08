@@ -2,13 +2,16 @@ package durable
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/triageagent-dev/alwayson/internal/matrix"
@@ -47,9 +50,10 @@ func (a *LeaderActivities) OpenRoom(ctx context.Context, alias, name string) (st
 		return "", nil
 	}
 	if err := a.matrix.EnsureUser(ctx, leaderUser, "alwayson (leader)"); err != nil {
-		return "", err
+		return "", matrixRetry(err)
 	}
-	return a.matrix.EnsureRoom(ctx, leaderUser, alias, truncate(name, 100), name, a.o.MatrixOperator)
+	room, err := a.matrix.EnsureRoom(ctx, leaderUser, alias, truncate(name, 100), name, a.o.MatrixOperator)
+	return room, matrixRetry(err)
 }
 
 // Post says something in a room as the leader or as a spot. A retried activity
@@ -60,14 +64,28 @@ func (a *LeaderActivities) Post(ctx context.Context, room, speaker, text string)
 	}
 	if speaker != leaderUser {
 		if err := a.matrix.EnsureUser(ctx, speaker, speaker+" (spot)"); err != nil {
-			return err
+			return matrixRetry(err)
 		}
 		if err := a.matrix.Join(ctx, room, leaderUser, speaker); err != nil {
-			return err
+			return matrixRetry(err)
 		}
 	}
 	info := activity.GetInfo(ctx)
-	return a.matrix.Send(ctx, room, speaker, info.WorkflowExecution.RunID+"-"+info.ActivityID, truncate(text, 8000))
+	return matrixRetry(a.matrix.Send(ctx, room, speaker, info.WorkflowExecution.RunID+"-"+info.ActivityID, truncate(text, 8000)))
+}
+
+// matrixRetry tells Temporal which failures to try again, and when.
+func matrixRetry(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case matrix.Permanent(err):
+		return temporal.NewNonRetryableApplicationError(err.Error(), "MatrixRejected", err)
+	case matrix.RetryAfter(err) > 0:
+		return temporal.NewApplicationErrorWithOptions(err.Error(), "MatrixLimit",
+			temporal.ApplicationErrorOptions{NextRetryDelay: matrix.RetryAfter(err), Cause: err})
+	}
+	return err
 }
 
 // spotUser is the Matrix user of a spot.
@@ -96,67 +114,98 @@ func post(ctx workflow.Context, room, speaker, text string) {
 }
 
 // listen passes what a person writes on to the job it is written to: the
-// leader reads the rooms, the spots do not.
+// leader reads the rooms, the spots do not. The position it has read up to is
+// kept on the server and only moves past a message that was delivered, so what
+// is written while the leader is away is delivered when it is back.
 func (l *Leader) listen(ctx context.Context, c client.Client, m *matrix.Client) {
-	since := ""
+	since, ready := "", false
+	delivered := map[string]bool{}
 	pause := func() {
 		select {
 		case <-ctx.Done():
 		case <-time.After(5 * time.Second):
 		}
 	}
+	warn := func(err error, what string) {
+		if ctx.Err() == nil {
+			l.o.Log.Warn().Err(err).Str("component", "matrix").Msg(what)
+			pause()
+		}
+	}
 	for ctx.Err() == nil {
-		if since == "" {
+		if !ready {
 			err := m.EnsureUser(ctx, leaderUser, "alwayson (leader)")
 			if err == nil {
 				_, err = m.EnsureRoom(ctx, leaderUser, teamRoom, "alwayson team", "Reflections and decisions. Write here to ask for an investigation.", l.o.MatrixOperator)
 			}
+			if err == nil {
+				since, err = m.LoadSince(ctx, leaderUser)
+			}
 			if err != nil {
-				l.o.Log.Warn().Err(err).Str("component", "matrix").Msg("messenger not ready")
-				pause()
+				warn(err, "messenger not ready")
 				continue
 			}
+			ready = true
 		}
 		msgs, next, err := m.Sync(ctx, leaderUser, since)
 		if err != nil {
-			if ctx.Err() == nil {
-				l.o.Log.Warn().Err(err).Str("component", "matrix").Msg("sync failed")
-				pause()
+			if matrix.Permanent(err) {
+				since = "" // the server no longer knows the position
 			}
+			warn(err, "sync failed")
 			continue
 		}
-		since = next
+		failed := false
 		for _, msg := range msgs {
 			from := matrix.Localpart(msg.Sender)
-			if from != l.o.MatrixOperator { // our own posts and the spots'
+			if from != l.o.MatrixOperator || delivered[msg.ID] { // our own posts and the spots'
 				continue
 			}
 			if err := l.deliver(ctx, c, m, msg, from); err != nil {
-				l.o.Log.Warn().Err(err).Str("component", "matrix").Msg("message not delivered")
+				warn(err, "message not delivered; it will be tried again")
+				failed = true
+				break
 			}
+			delivered[msg.ID] = true
+		}
+		if failed || next == since {
+			continue
+		}
+		since = next
+		clear(delivered)
+		if err := m.SaveSince(ctx, leaderUser, since); err != nil {
+			warn(err, "sync position not saved")
 		}
 	}
 }
 
+// deliver returns an error only when trying again could help.
 func (l *Leader) deliver(ctx context.Context, c client.Client, m *matrix.Client, msg matrix.Message, from string) error {
 	alias, err := m.Alias(ctx, leaderUser, msg.Room)
 	if err != nil {
 		return err
 	}
+	reply := func(text string) error {
+		return m.Send(ctx, msg.Room, leaderUser, "reply-"+shortHash(msg.ID), text)
+	}
 	switch {
 	case alias == teamRoom:
 		id, err := l.StartRCA(ctx, RCARequest{Subject: msg.Body})
-		say := "Started " + id + "; it has its own room."
-		if err != nil {
-			say = "I could not start that: " + err.Error()
+		if errors.Is(err, ErrNotReady) {
+			return err
 		}
-		return m.Send(ctx, msg.Room, leaderUser, fmt.Sprintf("reply-%d", time.Now().UnixNano()), say)
+		if err != nil {
+			return reply("I could not start that: " + err.Error())
+		}
+		return reply("Working on it as " + id + "; it has its own room.")
 	case strings.HasPrefix(alias, jobRoomPrefix):
 		id := strings.TrimPrefix(alias, jobRoomPrefix)
 		err := c.SignalWorkflow(ctx, id, "", SignalMessage, Message{From: from, Text: msg.Body})
-		if err != nil {
-			return m.Send(ctx, msg.Room, leaderUser, fmt.Sprintf("reply-%d", time.Now().UnixNano()), "This job is over; ask again in the team room.")
+		var gone *serviceerror.NotFound
+		if errors.As(err, &gone) {
+			return reply("This job is over; ask again in the team room.")
 		}
+		return err
 	}
 	return nil
 }

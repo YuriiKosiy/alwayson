@@ -33,6 +33,18 @@ curl -X POST localhost:8090/api/durable/reason -H 'Content-Type: application/jso
 
 Everything is read-only, so no workflow has an approval step.
 
+- **Upgrades.** A running job continues on the new code only if that code
+  replays its history. `replay_test.go` checks this against recorded histories;
+  a workflow change that fails it goes behind `workflow.GetVersion`.
+- **Spots** are made through ax-server's gRPC API (`--ax-server`), at most
+  `--max-spots` working at once.
+- **Retries** are bounded for tool servers (an unreachable one is left out of the
+  task) and for refused memory or chat calls. An activity that fails a third
+  time is logged and, for the leader, said in the team room.
+- **A watch** that the spot calls resolved is checked against the object's own
+  status, when the job knows the object (`Kind/name`).
+- The same question about the same thing joins the job that is already running.
+
 With `--matrix-url` each investigation has a Matrix room, and there is a team
 room for reflections and decisions. The leader is the application service: it
 posts for itself and for the spots (which hold no Matrix credential), and passes

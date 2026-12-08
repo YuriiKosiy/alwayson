@@ -30,15 +30,33 @@ type Client struct {
 
 // Message is a text message in a room.
 type Message struct {
+	ID     string // the event id
 	Room   string
 	Sender string // full user id
 	Body   string
 }
 
 type apiError struct {
-	Status  int
-	ErrCode string `json:"errcode"`
-	Message string `json:"error"`
+	Status       int
+	ErrCode      string `json:"errcode"`
+	Message      string `json:"error"`
+	RetryAfterMS int64  `json:"retry_after_ms"`
+}
+
+// Permanent reports an answer that trying again will not change.
+func Permanent(err error) bool {
+	var e *apiError
+	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500 &&
+		e.Status != http.StatusTooManyRequests && e.Status != http.StatusRequestTimeout
+}
+
+// RetryAfter is how long the server asks to wait, zero when it does not say.
+func RetryAfter(err error) time.Duration {
+	var e *apiError
+	if errors.As(err, &e) && e.Status == http.StatusTooManyRequests {
+		return time.Duration(e.RetryAfterMS) * time.Millisecond
+	}
+	return 0
 }
 
 func (e *apiError) Error() string {
@@ -176,6 +194,30 @@ func (c *Client) Alias(ctx context.Context, sender, room string) (string, error)
 	return name, err
 }
 
+const sinceType = "dev.alwayson.sync"
+
+func (c *Client) accountData(localpart string) string {
+	return api + "/user/" + url.PathEscape(c.UserID(localpart)) + "/account_data/" + sinceType
+}
+
+// LoadSince is the sync position saved for a user, empty when none is. It is
+// kept on the server, so a restart goes on where it stopped.
+func (c *Client) LoadSince(ctx context.Context, localpart string) (string, error) {
+	var out struct {
+		Since string `json:"since"`
+	}
+	err := c.do(ctx, http.MethodGet, c.accountData(localpart), localpart, nil, &out)
+	if hasCode(err, "M_NOT_FOUND") {
+		return "", nil
+	}
+	return out.Since, err
+}
+
+// SaveSince keeps the sync position.
+func (c *Client) SaveSince(ctx context.Context, localpart, since string) error {
+	return c.do(ctx, http.MethodPut, c.accountData(localpart), localpart, map[string]string{"since": since}, nil)
+}
+
 // session signs the application service in as one of its users.
 func (c *Client) session(ctx context.Context, localpart string) (string, error) {
 	var out struct {
@@ -194,7 +236,7 @@ func (c *Client) session(ctx context.Context, localpart string) (string, error) 
 // service sync by naming a user, so it signs in as sender; call it from one
 // goroutine.
 func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, string, error) {
-	q := url.Values{"timeout": {"25000"}}
+	q := url.Values{"timeout": {"25000"}, "filter": {`{"room":{"timeline":{"limit":100}}}`}}
 	if since == "" {
 		q.Set("timeout", "0")
 	} else {
@@ -206,6 +248,7 @@ func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, str
 			Join map[string]struct {
 				Timeline struct {
 					Events []struct {
+						EventID string `json:"event_id"`
 						Type    string `json:"type"`
 						Sender  string `json:"sender"`
 						Content struct {
@@ -235,7 +278,7 @@ func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, str
 		for room, r := range out.Rooms.Join {
 			for _, e := range r.Timeline.Events {
 				if e.Type == "m.room.message" && e.Content.MsgType == "m.text" {
-					msgs = append(msgs, Message{Room: room, Sender: e.Sender, Body: e.Content.Body})
+					msgs = append(msgs, Message{ID: e.EventID, Room: room, Sender: e.Sender, Body: e.Content.Body})
 				}
 			}
 		}

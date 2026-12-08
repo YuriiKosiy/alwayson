@@ -2,13 +2,15 @@ package durable
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/triageagent-dev/alwayson/internal/matrix"
 	"os"
-	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 )
@@ -28,8 +31,8 @@ type LeaderDeps struct {
 	Remember func(ctx context.Context, text, title, typ, about, ttl string, extra map[string]string) error
 	Snapshot func() string                                             // open issues and recent warnings; empty: nothing to review
 	Recall   func(ctx context.Context, query string) ([]string, error) // x-ray memory
-	// Runner runs the ax CLI; tests replace it.
-	Runner func(ctx context.Context, args ...string) (string, error)
+	Tasks    Tasks                                                     // nil: ax-server at --ax-server
+	Check    ObjectChecker                                             // nil: a watch has only the spot's word
 }
 
 // LeaderActivities run in the always-on process: spot lifecycle, memory and
@@ -98,47 +101,58 @@ func (a *LeaderActivities) running(ctx context.Context) string {
 
 // Spawn creates the spot's AX Task if it is not there and resumes it.
 func (a *LeaderActivities) Spawn(ctx context.Context, name string) error {
-	if _, err := a.deps.Runner(ctx, "get", "task", name); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	_, found, err := a.deps.Tasks.State(ctx, name)
+	if err != nil {
+		return err
+	}
+	if !found {
+		// Every spot has its own rate limit, so the number of spots is what
+		// bounds the load on the model provider.
+		if a.o.MaxSpots > 0 {
+			busy, err := a.deps.Tasks.Busy(ctx, spotPrefix)
+			if err != nil {
+				return err
+			}
+			if busy >= a.o.MaxSpots {
+				return temporal.NewApplicationError(fmt.Sprintf("all %d spots are busy", a.o.MaxSpots), "NoFreeSpot")
+			}
+		}
 		manifest, err := a.manifest(name)
 		if err != nil {
 			return temporal.NewNonRetryableApplicationError(err.Error(), "BadTemplate", nil)
 		}
-		f, err := os.CreateTemp("", "agent-*.yaml")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		_, werr := f.WriteString(manifest)
-		if err := errors.Join(werr, f.Close()); err != nil {
-			return err
-		}
-		if out, err := a.deps.Runner(ctx, "apply", "-f", f.Name()); err != nil {
-			return fmt.Errorf("ax apply: %w: %s", err, truncate(out, 400))
+		if err := a.deps.Tasks.Create(ctx, []byte(manifest)); err != nil {
+			if isBadTemplate(err) {
+				return temporal.NewNonRetryableApplicationError(err.Error(), "BadTemplate", nil)
+			}
+			return fmt.Errorf("create task: %w", err)
 		}
 	}
-	out, err := a.deps.Runner(ctx, "resume", "task", name)
-	if err != nil && !strings.Contains(strings.ToLower(out), "already running") {
-		return fmt.Errorf("ax resume: %w: %s", err, truncate(out, 400))
+	if err := a.deps.Tasks.Resume(ctx, name); err != nil {
+		return fmt.Errorf("resume task: %w", err)
 	}
 	return nil
 }
 
 // Suspend checkpoints a spot and frees its worker until Spawn resumes it.
 func (a *LeaderActivities) Suspend(ctx context.Context, name string) error {
-	out, err := a.deps.Runner(ctx, "suspend", "task", name)
-	if err != nil && !strings.Contains(strings.ToLower(out), "suspended") {
-		return fmt.Errorf("ax suspend: %w: %s", err, truncate(out, 400))
-	}
-	return nil
+	return a.deps.Tasks.Suspend(ctx, name)
 }
 
 // Remove deletes the spot's task. A task that is gone is fine.
 func (a *LeaderActivities) Remove(ctx context.Context, name string) error {
-	out, err := a.deps.Runner(ctx, "delete", "task", name)
-	if err != nil && !strings.Contains(strings.ToLower(out), "notfound") && !strings.Contains(strings.ToLower(out), "not found") {
-		return fmt.Errorf("ax delete: %w: %s", err, truncate(out, 400))
+	return a.deps.Tasks.Delete(ctx, name)
+}
+
+// Check asks the cluster about an object, so that "resolved" does not rest on a
+// model alone.
+func (a *LeaderActivities) Check(ctx context.Context, namespace, object string) (Health, error) {
+	if a.deps.Check == nil {
+		return Health{Detail: "no cluster check available"}, nil
 	}
-	return nil
+	return a.deps.Check(ctx, namespace, object)
 }
 
 func (a *LeaderActivities) manifest(name string) (string, error) {
@@ -169,8 +183,13 @@ func (a *LeaderActivities) Remember(ctx context.Context, kind, about, workflowID
 	// x-ray reads about as part of "key=value,key=value": a person's sentence
 	// may hold both signs.
 	attr := strings.NewReplacer(",", ";", "=", " ", "\n", " ").Replace(about)
-	return a.deps.Remember(ctx, text, kind+" report: "+truncate(about, 80), kind, truncate(attr, 120), "7d",
+	err := a.deps.Remember(ctx, text, kind+" report: "+truncate(about, 80), kind, truncate(attr, 120), "7d",
 		map[string]string{"source": "alwayson-durable", "workflow": workflowID})
+	if err != nil && strings.HasPrefix(err.Error(), "tool error:") {
+		// x-ray read the call and refused it: it will refuse it again.
+		return temporal.NewNonRetryableApplicationError(err.Error(), "MemoryRejected", err)
+	}
+	return err
 }
 
 // Snapshot describes what the leader currently sees.
@@ -181,19 +200,15 @@ func (a *LeaderActivities) Snapshot(context.Context) (string, error) {
 	return truncate(a.deps.Snapshot(), 8000), nil
 }
 
-func axRunner(ctx context.Context, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ax", args...).CombinedOutput()
-	return string(out), err
-}
-
 // Leader starts the loops. It is usable at once: until Temporal answers,
 // starting work fails and observations wait.
 type Leader struct {
 	o      Options
 	client atomic.Pointer[clientHolder]
-	obs    chan Observation
+
+	mu      sync.Mutex
+	pending []Observation // seen and not yet sent to the reflection loop
+	arrived chan struct{}
 }
 
 type clientHolder struct{ c client.Client }
@@ -204,10 +219,15 @@ var ErrNotReady = errors.New("temporal is not connected yet")
 // StartLeader runs the leader's worker, the reasoning schedule and the
 // observation feed in the background until ctx ends.
 func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
-	if deps.Runner == nil {
-		deps.Runner = axRunner
+	l := &Leader{o: o, arrived: make(chan struct{}, 1)}
+	if deps.Tasks == nil {
+		tasks, err := newAXTasks(o.AXServer)
+		if err != nil {
+			o.Log.Error().Err(err).Str("component", "durable").Msg("no spots: AX is not reachable")
+			return l
+		}
+		deps.Tasks = tasks
 	}
-	l := &Leader{o: o, obs: make(chan Observation, 256)}
 	go func() {
 		c, err := dial(ctx, o)
 		if err != nil {
@@ -220,16 +240,21 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("leader agent not set up")
 			return
 		}
-		w := worker.New(c, LeaderQueue, worker.Options{Plugins: []worker.Plugin{plugin}})
-		w.RegisterWorkflow(RCAWorkflow)
-		w.RegisterWorkflow(ReflectionWorkflow)
-		w.RegisterWorkflow(ReasoningWorkflow)
-		w.RegisterWorkflow(WatchWorkflow)
 		messenger, err := newMatrix(o)
 		if err != nil {
 			o.Log.Error().Err(err).Str("component", "matrix").Msg("messenger off")
 		}
-		w.RegisterActivity(&LeaderActivities{o: o, deps: deps, client: c, matrix: messenger})
+		activities := &LeaderActivities{o: o, deps: deps, client: c, matrix: messenger}
+		alerts := &retryAlerts{log: o.Log, tell: activities.alert}
+		w := worker.New(c, LeaderQueue, worker.Options{
+			Plugins:      []worker.Plugin{plugin},
+			Interceptors: []interceptor.WorkerInterceptor{alerts},
+		})
+		w.RegisterWorkflow(RCAWorkflow)
+		w.RegisterWorkflow(ReflectionWorkflow)
+		w.RegisterWorkflow(ReasoningWorkflow)
+		w.RegisterWorkflow(WatchWorkflow)
+		w.RegisterActivity(activities)
 		if err := w.Start(); err != nil {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("leader worker not started")
 			return
@@ -276,39 +301,61 @@ func (l *Leader) ensureSchedule(ctx context.Context, c client.Client) error {
 // Observe queues an observation for the reflection loop. It never blocks.
 func (l *Leader) Observe(o Observation) {
 	o.Message = truncate(o.Message, 300)
+	l.mu.Lock()
+	l.pending = capObservations(l.pending, []Observation{o}, maxPending)
+	l.mu.Unlock()
+	l.notify()
+}
+
+func (l *Leader) notify() {
 	select {
-	case l.obs <- o:
-	default: // a storm: the ones queued already say enough
+	case l.arrived <- struct{}{}:
+	default:
 	}
 }
 
 // feed sends observations in batches, so that a burst of events is a few
-// signals and one reflection.
+// signals and one reflection. A batch Temporal did not take is sent again.
 func (l *Leader) feed(ctx context.Context, c client.Client) {
-	const window = 2 * time.Second
-	var batch []Observation
-	var flush <-chan time.Time
+	sleep := func(d time.Duration) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(d):
+			return true
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case o := <-l.obs:
-			batch = appendObservations(batch, []Observation{o})
-			if flush == nil {
-				flush = time.After(window)
+		case <-l.arrived:
+		}
+		if !sleep(2 * time.Second) {
+			return
+		}
+		l.mu.Lock()
+		batch := l.pending
+		l.pending = nil
+		l.mu.Unlock()
+		if len(batch) == 0 {
+			continue
+		}
+		_, err := c.SignalWithStartWorkflow(ctx, reflectionID, SignalObservations, batch,
+			client.StartWorkflowOptions{ID: reflectionID, TaskQueue: LeaderQueue}, ReflectionWorkflow, ReflectionInput{
+				Model: l.o.Model,
+				Quiet: l.o.ReflectionQuiet, MaxWait: l.o.ReflectionMaxWait, MinGap: l.o.ReflectionMinGap, MaxSteps: l.o.MaxSteps,
+				Escalate: l.o.Escalate, Every: l.o.WatchEvery, For: l.o.WatchFor,
+			})
+		if err != nil {
+			l.o.Log.Warn().Err(err).Str("component", "durable").Int("observations", len(batch)).Msg("reflection signal failed; will send again")
+			l.mu.Lock()
+			l.pending = capObservations(batch, l.pending, maxPending)
+			l.mu.Unlock()
+			if !sleep(10 * time.Second) {
+				return
 			}
-		case <-flush:
-			flush = nil
-			_, err := c.SignalWithStartWorkflow(ctx, reflectionID, SignalObservations, batch,
-				client.StartWorkflowOptions{ID: reflectionID, TaskQueue: LeaderQueue}, ReflectionWorkflow, ReflectionInput{
-					Model: l.o.Model,
-					Quiet: l.o.ReflectionQuiet, MaxWait: l.o.ReflectionMaxWait, MinGap: l.o.ReflectionMinGap, MaxSteps: l.o.MaxSteps,
-					Escalate: l.o.Escalate, Every: l.o.WatchEvery, For: l.o.WatchFor,
-				})
-			if err != nil {
-				l.o.Log.Warn().Err(err).Str("component", "durable").Int("observations", len(batch)).Msg("reflection signal failed")
-			}
-			batch = nil
+			l.notify()
 		}
 	}
 }
@@ -341,7 +388,9 @@ func (l *Leader) StartRCA(ctx context.Context, req RCARequest) (string, error) {
 		req.For = l.o.WatchFor
 	}
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID:                       fmt.Sprintf("rca-%d", time.Now().UnixNano()),
+		// The same question about the same thing joins the job that is running.
+		ID:                       rcaID(req),
+		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 		TaskQueue:                LeaderQueue,
 		WorkflowExecutionTimeout: 2 * time.Hour,
 	}, RCAWorkflow, req)
@@ -402,4 +451,32 @@ func (l *Leader) Reason(ctx context.Context) error {
 		return err
 	}
 	return c.ScheduleClient().GetHandle(ctx, ReasoningSchedule).Trigger(ctx, client.ScheduleTriggerOptions{})
+}
+
+// rcaID names an investigation after what it is about. With an object it is the
+// name the leader's own escalation uses.
+func rcaID(req RCARequest) string {
+	if req.Object != "" {
+		return "rca-auto-" + slug(req.Namespace, req.Object)
+	}
+	return "rca-req-" + shortHash(strings.ToLower(strings.Join(strings.Fields(req.Subject), " "))+"|"+req.Namespace)
+}
+
+func shortHash(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+// alert says in the team room that something keeps failing.
+func (a *LeaderActivities) alert(ctx context.Context, key, text string) {
+	if a.matrix == nil {
+		return
+	}
+	room, err := a.matrix.EnsureRoom(ctx, leaderUser, teamRoom, "alwayson team", "alwayson team", a.o.MatrixOperator)
+	if err == nil {
+		err = a.matrix.Send(ctx, room, leaderUser, key, text)
+	}
+	if err != nil {
+		a.o.Log.Warn().Err(err).Str("component", "matrix").Msg("alert not posted")
+	}
 }

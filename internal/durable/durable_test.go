@@ -2,6 +2,7 @@ package durable
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	axv1 "github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/googleadk"
@@ -21,6 +23,7 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const fake = "fake-model"
@@ -212,39 +215,136 @@ func TestReasoningSkipsWhenThereIsNothing(t *testing.T) {
 	require.True(t, r.Skipped)
 }
 
-func TestSpawnFillsTheTemplateAndResumes(t *testing.T) {
+type fakeTasks struct {
+	calls   []string
+	applied string
+	exists  bool
+	busy    int
+}
+
+func (f *fakeTasks) State(context.Context, string) (axv1.TaskState, bool, error) {
+	return 0, f.exists, nil
+}
+func (f *fakeTasks) Create(_ context.Context, m []byte) error {
+	f.calls, f.applied = append(f.calls, "create"), string(m)
+	return nil
+}
+func (f *fakeTasks) Resume(context.Context, string) error {
+	f.calls = append(f.calls, "resume")
+	return nil
+}
+func (f *fakeTasks) Suspend(context.Context, string) error     { return nil }
+func (f *fakeTasks) Delete(context.Context, string) error      { return nil }
+func (f *fakeTasks) Busy(context.Context, string) (int, error) { return f.busy, nil }
+
+func spawner(t *testing.T, tasks Tasks) *LeaderActivities {
 	dir := t.TempDir()
 	write := func(name, body string) string {
 		p := filepath.Join(dir, name)
 		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
 		return p
 	}
-	var calls []string
-	var applied string
-	a := &LeaderActivities{
+	return &LeaderActivities{
 		o: Options{
+			MaxSpots:     2,
 			TaskTemplate: write("t.yaml", "name: __NAME__ token: __KUBE_TOKEN__ ca: __KUBE_CA_DATA__"),
 			KubeToken:    write("token", "tok\n"),
 			KubeCA:       write("ca", "CA"),
 		},
-		deps: LeaderDeps{Runner: func(_ context.Context, args ...string) (string, error) {
-			calls = append(calls, args[0])
-			switch args[0] {
-			case "get":
-				return "not found", os.ErrNotExist
-			case "apply":
-				b, err := os.ReadFile(args[2])
-				applied = string(b)
-				return "", err
-			}
-			return "", nil
-		}},
+		deps: LeaderDeps{Tasks: tasks},
 	}
+}
 
-	require.NoError(t, a.Spawn(context.Background(), "ao-rca-1"))
+func TestSpawnFillsTheTemplateAndResumes(t *testing.T) {
+	tasks := &fakeTasks{}
 
-	require.Equal(t, []string{"get", "apply", "resume"}, calls)
-	require.Equal(t, "name: ao-rca-1 token: tok ca: Q0E=", applied)
+	require.NoError(t, spawner(t, tasks).Spawn(context.Background(), "ao-rca-1"))
+
+	require.Equal(t, []string{"create", "resume"}, tasks.calls)
+	require.Equal(t, "name: ao-rca-1 token: tok ca: Q0E=", tasks.applied)
+}
+
+func TestSpawnWaitsWhenEverySpotIsBusyButWakesItsOwn(t *testing.T) {
+	full := &fakeTasks{busy: 2}
+	require.ErrorContains(t, spawner(t, full).Spawn(context.Background(), "ao-rca-1"), "busy")
+	require.Empty(t, full.calls)
+
+	mine := &fakeTasks{busy: 2, exists: true}
+	require.NoError(t, spawner(t, mine).Spawn(context.Background(), "ao-watch-1"))
+	require.Equal(t, []string{"resume"}, mine.calls)
+}
+
+func TestAnUnreachableToolServerIsLeftOut(t *testing.T) {
+	var s testsuite.WorkflowTestSuite
+	e := s.NewTestWorkflowEnvironment()
+	attempts := 0
+	llm := googleadk.NewFakeModel(text("answered without them"))
+	acts, err := googleadk.NewActivities(googleadk.Config{
+		Models: map[string]googleadk.ModelFactory{fake: func(context.Context, string) (model.LLM, error) { return llm, nil }},
+		MCPToolsets: map[string]googleadk.MCPFactory{"k8s": func(context.Context) (tool.Toolset, error) {
+			attempts++
+			return nil, errors.New("connection refused")
+		}},
+	})
+	require.NoError(t, err)
+	acts.Register(e)
+	e.RegisterWorkflowWithOptions((&spotHost{servers: []string{"k8s"}}).Run, workflow.RegisterOptions{Name: SpotWorkflowName})
+
+	e.ExecuteWorkflow(SpotWorkflowName, SpotInput{Kind: KindRCA, Model: fake, Goal: "x"})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r SpotResult
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Equal(t, "answered without them", r.Text)
+	require.Equal(t, 3, attempts, "tried a bounded number of times, once")
+}
+
+func TestTheClusterHasTheLastWordOnResolved(t *testing.T) {
+	e := env(t,
+		call("report_verdict", map[string]any{"resolved": true, "summary": "looks fine"}), text("a"),
+		call("report_verdict", map[string]any{"resolved": true, "summary": "really fine"}), text("b"))
+	spawns(e)
+	remembers(e)
+	e.OnActivity(leaderActs.Check, mock.Anything, "demo", "Deployment/web").Return(Health{Known: true, Detail: "0 of 1 ready"}, nil).Once()
+	e.OnActivity(leaderActs.Check, mock.Anything, "demo", "Deployment/web").Return(Health{Known: true, Healthy: true, Detail: "1 of 1 ready"}, nil)
+
+	e.ExecuteWorkflow(WatchWorkflow, WatchInput{Subject: "x", Namespace: "demo", Object: "Deployment/web", Model: fake, Every: time.Minute, For: time.Hour})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Contains(t, r.Text, "The cluster agrees: 1 of 1 ready")
+	e.AssertNumberOfCalls(t, "Check", 2)
+}
+
+func TestANoisyNamespaceDoesNotPushOutAQuietOne(t *testing.T) {
+	have := []Observation{{Namespace: "quiet", Object: "Pod/a"}}
+	for i := range 100 {
+		have = capObservations(have, []Observation{{Namespace: "noisy", Object: fmt.Sprintf("Pod/%d", i)}}, 10)
+	}
+	require.Len(t, have, 10)
+	require.Equal(t, "quiet", have[0].Namespace)
+	require.Equal(t, "Pod/99", have[9].Object)
+}
+
+func TestTheSameQuestionNamesTheSameJob(t *testing.T) {
+	require.Equal(t, rcaID(RCARequest{Subject: "Web is  down", Namespace: "d"}), rcaID(RCARequest{Subject: "web is down", Namespace: "d"}))
+	require.NotEqual(t, rcaID(RCARequest{Subject: "web is down"}), rcaID(RCARequest{Subject: "api is down"}))
+	require.Equal(t, "rca-auto-demo-deployment-web", rcaID(RCARequest{Subject: "anything", Namespace: "demo", Object: "Deployment/web"}))
+}
+
+func TestJudgeReadsTheControllersStatus(t *testing.T) {
+	obj := func(kind string, status map[string]any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{"kind": kind, "metadata": map[string]any{"name": "x"}, "status": status}}
+	}
+	ready := func(v string) map[string]any {
+		return map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": v}}}
+	}
+	require.True(t, judge(obj("HelmRelease", ready("True"))).Healthy)
+	require.True(t, judge(obj("HelmRelease", ready("False"))).Known)
+	require.False(t, judge(obj("HelmRelease", ready("False"))).Healthy)
+	require.False(t, judge(obj("Deployment", map[string]any{"readyReplicas": int64(0)})).Healthy)
+	require.False(t, judge(obj("ConfigMap", map[string]any{})).Known)
 }
 
 func TestToolSchemasBuild(t *testing.T) {

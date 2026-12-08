@@ -296,6 +296,11 @@ func run() error {
 			deps.Remember = xr.Remember
 			deps.Recall = recallNotes(xr)
 		}
+		if check, err := durable.NewObjectChecker(restCfg); err != nil {
+			log.Warn().Err(err).Msg("watches cannot check the cluster")
+		} else {
+			deps.Check = check
+		}
 		leader = durable.StartLeader(ctx, durableOpts, deps)
 		observeIssues(store, leader)
 		warningHandler = observer{next: warningHandler, leader: leader}

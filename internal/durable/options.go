@@ -43,6 +43,9 @@ type Options struct {
 	MatrixTokenFile  string
 	MatrixOperator   string
 
+	AXServer string
+	MaxSpots int
+
 	Log zerolog.Logger
 }
 
@@ -66,6 +69,8 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.MatrixServerName, "matrix-server-name", "", "the Matrix server name in user and room ids")
 	fs.StringVar(&o.MatrixTokenFile, "matrix-token-file", "", "file with the application service's as_token")
 	fs.StringVar(&o.MatrixOperator, "matrix-operator", "operator", "user who is invited to every room and may write to jobs")
+	fs.StringVar(&o.AXServer, "ax-server", os.Getenv("AX_SERVER"), "ax-server's address, where the leader makes spots")
+	fs.IntVar(&o.MaxSpots, "max-spots", 4, "spots working at once; more jobs wait; 0 is no limit")
 	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model calls one spot task may make")
 }
 

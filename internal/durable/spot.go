@@ -2,10 +2,14 @@ package durable
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"go.temporal.io/googleadk"
+	"go.temporal.io/sdk/interceptor"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/adk/v2/agent"
@@ -74,11 +78,31 @@ type tracked struct {
 	tool.Toolset
 	server string
 	from   map[string]string
+	// down is set once the server could not be reached: the task goes on without
+	// its tools rather than fail, or spend retries on every later step.
+	down        *bool
+	unavailable func(server string)
+}
+
+// lost reports whether err means the server is unreachable, and notes it.
+func (t tracked) lost(err error) bool {
+	if err == nil || temporal.IsCanceledError(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	*t.down = true
+	t.unavailable(t.server)
+	return true
 }
 
 // Tools implements tool.Toolset.
 func (t tracked) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
+	if *t.down {
+		return nil, nil
+	}
 	list, err := t.Toolset.Tools(ctx)
+	if t.lost(err) {
+		return nil, nil
+	}
 	for _, x := range list {
 		t.from[x.Name()] = t.server
 	}
@@ -89,8 +113,10 @@ func (t tracked) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 func (t tracked) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
 	if p, ok := t.Toolset.(interface {
 		ProcessRequest(agent.Context, *model.LLMRequest) error
-	}); ok {
-		return p.ProcessRequest(ctx, req)
+	}); ok && !*t.down {
+		if err := p.ProcessRequest(ctx, req); !t.lost(err) {
+			return err
+		}
 	}
 	return nil
 }
@@ -143,8 +169,15 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 	from := map[string]string{} // tool name -> server
 	for _, name := range h.servers {
 		patterns := h.allow[strings.ToLower(name)]
-		toolsets = append(toolsets, tracked{server: name, from: from, Toolset: googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{
-			Name:       name,
+		toolsets = append(toolsets, tracked{server: name, from: from, down: new(bool), unavailable: func(server string) {
+			note("the " + server + " tools are unreachable; going on without them")
+		}, Toolset: googleadk.NewMCPToolset(googleadk.MCPToolsetOptions{
+			Name: name,
+			// Without a limit Temporal would retry an unreachable server for ever.
+			ActivityOptions: workflow.ActivityOptions{
+				StartToCloseTimeout: time.Minute,
+				RetryPolicy:         &temporal.RetryPolicy{InitialInterval: 2 * time.Second, BackoffCoefficient: 2, MaximumInterval: 10 * time.Second, MaximumAttempts: 3},
+			},
 			ToolFilter: func(_ agent.ReadonlyContext, t tool.Tool) bool { return mcpserver.ToolAllowed(patterns, t.Name()) },
 		})})
 	}
@@ -222,6 +255,7 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	defer c.Close()
 	w := worker.New(c, o.AgentQueue, worker.Options{
 		Plugins:                            []worker.Plugin{plugin},
+		Interceptors:                       []interceptor.WorkerInterceptor{&retryAlerts{log: o.Log}},
 		MaxConcurrentActivityExecutionSize: 4,
 		TaskQueueActivitiesPerSecond:       2,
 	})

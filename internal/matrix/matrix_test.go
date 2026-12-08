@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -63,4 +64,40 @@ func TestRoomsMessagesAndSync(t *testing.T) {
 	all := strings.Join(calls, "\n")
 	require.Contains(t, all, `"@operator:s"`)
 	require.Contains(t, all, "PUT /_matrix/client/v3/rooms/!r:s/send/m.room.message/txn-1 @spot-a:s")
+}
+
+func TestTheSyncPositionIsKeptOnTheServer(t *testing.T) {
+	saved := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Contains(t, r.URL.Path, "/account_data/")
+		switch {
+		case r.Method == http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			saved = string(b)
+			_, _ = w.Write([]byte("{}"))
+		case saved == "":
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"errcode":"M_NOT_FOUND"}`))
+		default:
+			_, _ = w.Write([]byte(saved))
+		}
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, ServerName: "s", Token: "tok"}
+	ctx := context.Background()
+
+	since, err := c.LoadSince(ctx, "alwayson")
+	require.NoError(t, err)
+	require.Empty(t, since)
+	require.NoError(t, c.SaveSince(ctx, "alwayson", "n7"))
+	since, err = c.LoadSince(ctx, "alwayson")
+	require.NoError(t, err)
+	require.Equal(t, "n7", since)
+}
+
+func TestWhichFailuresAreWorthAnotherTry(t *testing.T) {
+	require.True(t, Permanent(&apiError{Status: 403}))
+	require.False(t, Permanent(&apiError{Status: 429, RetryAfterMS: 2000}))
+	require.False(t, Permanent(&apiError{Status: 502}))
+	require.Equal(t, 2*time.Second, RetryAfter(&apiError{Status: 429, RetryAfterMS: 2000}))
 }

@@ -3,6 +3,7 @@ package durable
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +15,17 @@ import (
 	"google.golang.org/adk/v2/tool/functiontool"
 )
 
+// Changes to a workflow's commands are made behind one of these, so that a job
+// started by an earlier release still replays (replay_test.go).
 const (
+	changeSayFailure = "rca-says-why-it-failed"
+	changeSayUnread  = "rca-says-what-it-did-not-pass-on"
+	changeCheck      = "watch-checks-the-cluster"
+)
+
+const (
+	spotPrefix      = "ao-"
+	maxPending      = 200
 	maxObservations = 40
 	// A spot reports every model and tool call. This long without a word and
 	// the leader wakes it: it may be suspended or restarted.
@@ -211,6 +222,7 @@ func remember(ctx workflow.Context, kind, about, text string) {
 	id := workflow.GetInfo(ctx).WorkflowExecution.ID
 	opts := leaderCtx(ctx)
 	opts = workflow.WithScheduleToCloseTimeout(opts, 2*time.Minute)
+	opts = workflow.WithRetryPolicy(opts, temporal.RetryPolicy{InitialInterval: 5 * time.Second, BackoffCoefficient: 2, MaximumAttempts: 5})
 	if err := workflow.ExecuteActivity(opts, leaderActs.Remember, kind, about, id, text).Get(ctx, nil); err != nil {
 		workflow.GetLogger(ctx).Warn("report not saved to memory", "error", err)
 	}
@@ -253,6 +265,9 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 	}
 	fail := func(err error) (Report, error) {
 		st.State, done = "failed: "+errText(err), true
+		if req.Room != "" && ctx.Err() == nil && workflow.GetVersion(ctx, changeSayFailure, workflow.DefaultVersion, 1) == 1 {
+			post(ctx, req.Room, leaderUser, "I could not finish this: "+truncate(errText(err), 500))
+		}
 		_ = workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) })
 		return Report{}, err
 	}
@@ -303,7 +318,7 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		st.State, st.Watch, report.Started = "watching", id, id
 		post(ctx, req.Room, leaderUser, "I will keep watching it. Write here to ask for a check now, or write stop.")
 		watch := workflow.ExecuteChildWorkflow(cctx, WatchWorkflow, WatchInput{
-			Subject: req.Subject, Namespace: req.Namespace, Report: text, Room: req.Room, Model: req.Model, Every: req.Every, For: req.For, MaxSteps: req.MaxSteps,
+			Subject: req.Subject, Namespace: req.Namespace, Object: req.Object, Report: text, Room: req.Room, Model: req.Model, Every: req.Every, For: req.For, MaxSteps: req.MaxSteps,
 		})
 		messages := workflow.GetSignalChannel(ctx, SignalMessage)
 		for !watch.IsReady() {
@@ -327,6 +342,22 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		}
 	}
 	st.State = "done"
+	// What was written too late to reach the spot is said, not dropped.
+	unread := a.inbox
+	for late := workflow.GetSignalChannel(ctx, SignalMessage); ; {
+		var m Message
+		if !late.ReceiveAsync(&m) {
+			break
+		}
+		unread = append(unread, m)
+	}
+	if len(unread) > 0 && req.Room != "" && workflow.GetVersion(ctx, changeSayUnread, workflow.DefaultVersion, 1) == 1 {
+		texts := make([]string, len(unread))
+		for i, m := range unread {
+			texts[i] = m.Text
+		}
+		post(ctx, req.Room, leaderUser, "The work was over before this reached anyone: "+truncate(strings.Join(texts, " | "), 500)+" Ask again in the team room.")
+	}
 	if err := workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) }); err != nil {
 		return Report{}, err
 	}
@@ -389,6 +420,21 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 				in.Subject, orAll(in.Namespace), truncate(in.Report, 3000))}, nil)
 		if err != nil {
 			return Report{}, err
+		}
+		if v.Resolved && workflow.GetVersion(ctx, changeCheck, workflow.DefaultVersion, 1) == 1 {
+			var h Health
+			err := workflow.ExecuteActivity(chatCtx(ctx), leaderActs.Check, in.Namespace, in.Object).Get(ctx, &h)
+			switch {
+			case err != nil:
+				v.Summary += " (Not checked against the cluster: " + truncate(errText(err), 200) + ")"
+			case !h.Known:
+				v.Summary += " (The spot's word only: " + h.Detail + ")"
+			case h.Healthy:
+				v.Summary += " (The cluster agrees: " + h.Detail + ")"
+			default:
+				v.Resolved = false
+				v.Summary = "The spot said resolved, the cluster does not: " + h.Detail + ". Spot: " + v.Summary
+			}
 		}
 		st.Checks = append(st.Checks, v.Summary)
 		post(ctx, in.Room, spotUser(a.name), v.Summary)
@@ -536,7 +582,7 @@ func escalate(ctx workflow.Context, in ReflectionInput, e Escalation) string {
 		WorkflowExecutionTimeout: 2 * time.Hour,
 	})
 	child := workflow.ExecuteChildWorkflow(cctx, RCAWorkflow, RCARequest{
-		Subject: e.Subject, Namespace: e.Namespace, Model: in.Model, MaxSteps: in.MaxSteps, Watch: true, Every: in.Every, For: in.For,
+		Subject: e.Subject, Namespace: e.Namespace, Object: e.Object, Model: in.Model, MaxSteps: in.MaxSteps, Watch: true, Every: in.Every, For: in.For,
 	})
 	if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
 		if temporal.IsWorkflowExecutionAlreadyStartedError(err) {
@@ -612,6 +658,12 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 
 // appendObservations keeps one entry per object and reason, newest message.
 func appendObservations(have, more []Observation) []Observation {
+	return capObservations(have, more, maxObservations)
+}
+
+// capObservations merges more into have and keeps at most limit. Room is taken
+// from the namespace that has most, so a noisy one cannot push out a quiet one.
+func capObservations(have, more []Observation, limit int) []Observation {
 next:
 	for _, o := range more {
 		for i, h := range have {
@@ -622,8 +674,18 @@ next:
 		}
 		have = append(have, o)
 	}
-	if len(have) > maxObservations {
-		have = have[len(have)-maxObservations:]
+	for len(have) > limit {
+		count := map[string]int{}
+		for _, o := range have {
+			count[o.Namespace]++
+		}
+		drop := 0
+		for i, o := range have {
+			if count[o.Namespace] > count[have[drop].Namespace] {
+				drop = i
+			}
+		}
+		have = slices.Delete(have, drop, drop+1)
 	}
 	return have
 }
