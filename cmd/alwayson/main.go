@@ -17,6 +17,7 @@ import (
 	"github.com/triageagent-dev/alwayson/internal/chat"
 	"github.com/triageagent-dev/alwayson/internal/config"
 	"github.com/triageagent-dev/alwayson/internal/controller"
+	"github.com/triageagent-dev/alwayson/internal/durable"
 	"github.com/triageagent-dev/alwayson/internal/gemini"
 	"github.com/triageagent-dev/alwayson/internal/issue"
 	"github.com/triageagent-dev/alwayson/internal/kube"
@@ -46,6 +47,8 @@ func run() error {
 	cfg := config.Default()
 	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
 	cfg.AddFlags(fs)
+	var durableOpts durable.Options
+	durableOpts.AddFlags(fs)
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		return err
 	}
@@ -134,6 +137,23 @@ func run() error {
 	if workspace == "" {
 		workspace = cluster.Context
 	}
+	durableOpts.Log = log
+
+	if durableOpts.AgentQueue != "" {
+		if gem == nil {
+			return errors.New("--temporal-agent-queue needs --gemini")
+		}
+		return subAgent(ctx, durableOpts, &durable.AgentActivities{
+			LLM:   llm.Gemini{Client: gem, Timeout: cfg.ReflectionCallTimeout, Log: log, Name: "subagent"},
+			Model: cfg.ReflectionModel,
+			Tools: mcpserver.NewGateway(nil, mcpMgr, mcpserver.GatewayOptions{
+				AllowTools:  cfg.AllowToolsFor(),
+				AllowOwners: []string{"triageagent-dev"},
+				KubeContext: cluster.Context,
+				Log:         log,
+			}),
+		})
+	}
 
 	store := issue.NewStore()
 	evbuf := observe.NewEventBuffer(cfg.EventsBuffer)
@@ -173,8 +193,9 @@ func run() error {
 		Dur("decisionTimeout", cfg.DecisionTimeout).
 		Msg("event pipeline")
 
-	reflectionOn := cfg.Reflection && pipelineOn && cfg.Gemini && gem != nil
-	if cfg.Reflection && !reflectionOn {
+	// With Temporal, reflection is the durable workflow, not the in-process loop.
+	reflectionOn := cfg.Reflection && durableOpts.Address == "" && pipelineOn && cfg.Gemini && gem != nil
+	if cfg.Reflection && durableOpts.Address == "" && !reflectionOn {
 		log.Info().Bool("pipeline", pipelineOn).Bool("gemini", cfg.Gemini).Msg("reflection needs --gemini and the x-ray pipeline; reflection off")
 	}
 	var ruleStore *rules.Store
@@ -274,11 +295,25 @@ func run() error {
 		}
 	}
 
+	var leader *durable.Leader
+	if durableOpts.Address != "" {
+		deps := durable.LeaderDeps{Snapshot: func() string { return snapshot(store, evbuf) }}
+		if xr != nil {
+			deps.Remember = xr.Remember
+		}
+		leader = durable.StartLeader(ctx, durableOpts, deps)
+		observeIssues(store, leader)
+		warningHandler = observer{next: warningHandler, leader: leader}
+	}
+
 	if cfg.MCPListen != "" {
 		info := version.Current(cluster.Context, cluster.Server)
 		srv := mcpserver.New(cfg.MCPListen, info, log, sources)
 		if cfg.UI {
 			srv.Handle("/", newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker, tools))
+		}
+		if leader != nil {
+			srv.Handle("/api/durable/", leader.Handler())
 		}
 		if err := srv.Start(ctx); err != nil {
 			return fmt.Errorf("mcp listen %s: %w", cfg.MCPListen, err)

@@ -6,6 +6,27 @@ It watches `events.k8s.io/v1` Events, matches them to services in an x-ray servi
 
 Configuration is flags-only. Logs go through [zerolog](https://github.com/rs/zerolog).
 
+## Durable loops (Temporal)
+
+With `--temporal-address` the leader runs its loops as Temporal workflows. The
+work happens in sub-agents: one AX Task per run, each with its own task queue,
+where every model call and tool call is one activity.
+
+| Loop | Started by | Patterns |
+|---|---|---|
+| Reflection | Warning events and issue changes | Signal with Start, event accumulator, Continue-As-New |
+| Reasoning | a Temporal Schedule (`--reasoning-interval`) | schedule, overlap skip |
+| RCA | on demand | early return (Update), fan-out, heartbeats, worker-specific task queue |
+
+```
+curl -X POST localhost:8090/api/durable/rca -H 'Content-Type: application/json' \
+  -d '{"Subject":"pod x keeps restarting","Namespace":"default"}'
+curl localhost:8090/api/durable/rca/<id>
+curl -X POST localhost:8090/api/durable/reason -H 'Content-Type: application/json'
+```
+
+Everything is read-only, so no workflow has an approval step.
+
 ## Requirements
 
 - Go 1.27 or later
