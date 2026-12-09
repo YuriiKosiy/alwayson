@@ -16,6 +16,7 @@ type Config struct {
 	Master              string
 	Namespace           string
 	Resync              time.Duration
+	WatchApplications   bool
 	LogLevel            string
 	LogFormat           string
 	SkipInfo            bool
@@ -148,6 +149,8 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Optional Kubernetes API server URL, overriding the value in the selected context.")
 	fs.StringVar(&c.Namespace, "namespace", c.Namespace,
 		"Namespace to watch. Empty (default) watches Events in all namespaces.")
+	fs.BoolVar(&c.WatchApplications, "watch-applications", c.WatchApplications,
+		"Also watch Applications (app.k8s.io v1beta1): their Ready changes are recorded as events, and an Application that becomes Ready (or is removed) closes the open issues of its components. Needs the Application CRD and its controller; off by default.")
 	fs.DurationVar(&c.Resync, "resync", c.Resync,
 		"Informer resync period. 0 disables periodic resync (default).")
 	fs.StringVar(&c.LogLevel, "log-level", c.LogLevel,

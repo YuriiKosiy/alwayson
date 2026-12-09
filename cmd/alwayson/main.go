@@ -15,6 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/triageagent-dev/alwayson/internal/analyzer"
+	"github.com/triageagent-dev/alwayson/internal/appwatch"
 	"github.com/triageagent-dev/alwayson/internal/chat"
 	"github.com/triageagent-dev/alwayson/internal/config"
 	"github.com/triageagent-dev/alwayson/internal/controller"
@@ -35,6 +36,7 @@ import (
 	"github.com/triageagent-dev/alwayson/internal/version"
 	"github.com/triageagent-dev/alwayson/internal/xray"
 	"google.golang.org/genai"
+	"k8s.io/client-go/dynamic"
 )
 
 func main() {
@@ -352,6 +354,14 @@ func run() error {
 		if err := srv.Start(ctx); err != nil {
 			return fmt.Errorf("mcp listen %s: %w", cfg.MCPListen, err)
 		}
+	}
+
+	if cfg.WatchApplications {
+		dyn, err := dynamic.NewForConfig(restCfg)
+		if err != nil {
+			return fmt.Errorf("--watch-applications: %w", err)
+		}
+		appwatch.New(dyn, appwatch.Options{Namespace: cfg.Namespace, Resync: cfg.Resync, Events: evbuf, Issues: store}, log).Start(ctx)
 	}
 
 	ctrl := controller.New(client, controller.Options{
