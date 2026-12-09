@@ -158,7 +158,7 @@ func TestLeaderWakesAQuietSpot(t *testing.T) {
 }
 
 func TestSpotReflectsAndTheLeaderDecides(t *testing.T) {
-	e := env(t, text("ego is still failing"), call("decide", map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found", "reason": "still failing"}), text("done"))
+	e := env(t, call("decide", map[string]any{"reflect": true, "reason": "cannot tell"}), text("ok"), text("ego is still failing"), call("decide", map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found", "reason": "still failing"}), text("done"))
 	spawns(e)
 	remembers(e)
 	var seen []Observation
@@ -184,6 +184,23 @@ func TestSpotReflectsAndTheLeaderDecides(t *testing.T) {
 	require.Equal(t, "chart not found", asked.Subject)
 	require.Equal(t, fake, asked.Model)
 	require.True(t, asked.Watch)
+}
+
+func TestTheLeaderDecidesBeforeAnySpot(t *testing.T) {
+	e := env(t, call("decide", map[string]any{"escalate": false, "reason": "start-up noise"}), text("ok"))
+	e.OnActivity(leaderActs.Awareness, mock.Anything, mock.Anything).Return("situation", nil)
+	spawns(e)
+	e.RegisterDelayedCallback(func() {
+		e.SignalWorkflow(SignalObservations, []Observation{{Kind: "event", Namespace: "d", Object: "Pod/a", Reason: "BackOff"}})
+	}, 0)
+
+	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: time.Second, MaxWait: time.Minute, MinGap: time.Second, Model: fake, Escalate: true})
+
+	require.NoError(t, e.GetWorkflowError())
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Equal(t, "start-up noise", r.Text)
+	e.AssertNotCalled(t, "Spawn", mock.Anything, mock.Anything)
 }
 
 func TestWatchSuspendsBetweenChecksUntilResolved(t *testing.T) {

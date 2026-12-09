@@ -44,7 +44,7 @@ func genaiDecider(ctx context.Context, model, conversation, known, message strin
 	span.SetAttributes(
 		attribute.String("gen_ai.operation.name", "generate_content"),
 		attribute.String("gen_ai.request.model", model),
-		attribute.String("gen_ai.agent.name", "leader_chat"),
+		attribute.String("gen_ai.agent.name", leaderAgent),
 		attribute.String("gen_ai.conversation.id", conversation),
 	)
 	str := &genai.Schema{Type: genai.TypeString}
@@ -88,7 +88,7 @@ func modelDecider(build func(context.Context, string) (model.LLM, error)) Decide
 		span.SetAttributes(
 			attribute.String("gen_ai.operation.name", "generate_content"),
 			attribute.String("gen_ai.request.model", name),
-			attribute.String("gen_ai.agent.name", "leader_chat"),
+			attribute.String("gen_ai.agent.name", leaderAgent),
 			attribute.String("gen_ai.conversation.id", conversation),
 		)
 		str := &genai.Schema{Type: genai.TypeString}

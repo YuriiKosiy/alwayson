@@ -89,7 +89,7 @@ func (t *traces) up(ctx context.Context) error {
 
 // start exports this process's spans, ADK's among them, to ego. Spans made
 // inside workflows are not sent again when a workflow replays.
-func (t *traces) start(ctx context.Context, service, tenant string) (func(), error) {
+func (t *traces) start(ctx context.Context, service, tenant, agent string) (func(), error) {
 	exporter, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(t.endpoint), otlptracehttp.WithHeaders(t.headers))
 	if err != nil {
 		return nil, err
@@ -101,6 +101,8 @@ func (t *traces) start(ctx context.Context, service, tenant string) (func(), err
 			attribute.String("service.name", service),
 			attribute.String("service.version", version.Version),
 			attribute.String("ego.tenant", tenant),
+			// A process is one agent: model calls that name none are its own.
+			attribute.String("gen_ai.agent.name", agent),
 		)),
 	)
 	otel.SetTracerProvider(provider)

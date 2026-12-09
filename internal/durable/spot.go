@@ -309,7 +309,7 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	if err != nil {
 		return fmt.Errorf("no traces, no spend: %w", err)
 	}
-	flush, err := t.start(ctx, "alwayson-spot-"+roleOf(o.AgentQueue), o.Tenant)
+	flush, err := t.start(ctx, "alwayson-spot-"+roleOf(o.AgentQueue), o.Tenant, "spot_"+roleOf(o.AgentQueue))
 	if err != nil {
 		return err
 	}

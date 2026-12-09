@@ -69,10 +69,11 @@ type Progress struct {
 
 // Escalation is the leader's decision about starting an RCA.
 type Escalation struct {
-	Escalate  bool   `json:"escalate" jsonschema:"true to start a root cause analysis"`
-	Namespace string `json:"namespace" jsonschema:"namespace of the broken object"`
-	Object    string `json:"object" jsonschema:"Kind/name of the broken object"`
-	Subject   string `json:"subject" jsonschema:"the problem in one sentence"`
+	Escalate  bool   `json:"escalate,omitempty" jsonschema:"true to start a root cause analysis"`
+	Reflect   bool   `json:"reflect,omitempty" jsonschema:"true when a spot must look at the events before you can tell"`
+	Namespace string `json:"namespace,omitempty" jsonschema:"namespace of the broken object"`
+	Object    string `json:"object,omitempty" jsonschema:"Kind/name of the broken object"`
+	Subject   string `json:"subject,omitempty" jsonschema:"the problem in one sentence"`
 	Reason    string `json:"reason" jsonschema:"why, in one or two sentences"`
 }
 

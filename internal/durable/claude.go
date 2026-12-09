@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/anthropicmodel"
 )
@@ -203,6 +204,9 @@ func claudeModel(ctx context.Context, name string, auth *claudeAuth) (model.LLM,
 		AuthToken: "replaced-by-egress",
 		// The tool descriptions are the bulk of every call and do not change.
 		PromptCache: &anthropicmodel.PromptCacheConfig{},
+		// ADK records every model call with its tokens already; the SDK's own
+		// span would count each one twice.
+		RequestOptions: []option.RequestOption{option.WithoutOpenTelemetry()},
 	}
 	if auth != nil {
 		cfg.HTTPClient = &http.Client{Transport: bearer{auth}, Timeout: 3 * time.Minute}

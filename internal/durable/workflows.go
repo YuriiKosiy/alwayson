@@ -25,6 +25,7 @@ const (
 	changeSayLoopFailed = "loops-say-why-they-failed"
 	changeTalk          = "spots-talk-in-rooms"
 	changeQuiet         = "rooms-hold-only-what-matters"
+	changeDecideFirst   = "leader-decides-before-any-spot"
 )
 
 // maxFailedChecks ends a watch that cannot look any more.
@@ -41,11 +42,16 @@ const (
 )
 
 const leaderSystem = "You are alwayson, the leader of a read-only Kubernetes triage team. " +
+	"First decide from what you are given: escalate when one problem clearly needs a root cause analysis now; " +
+	"reflect when a spot must look at the events before you can tell; neither when it is noise or already handled. " +
 	"You are given new observations, what x-ray memory knows, what is already being worked on and " +
 	"what your reflection spot found. You only decide; spots do the work. " +
 	"Decide whether one problem needs a root cause analysis now, and answer by calling decide exactly once. " +
 	"Escalate only a problem that is still breaking something and that nobody is working on; " +
 	"never start-up noise that has passed."
+
+// leaderAgent is the name the leader's decisions go by, in ego too.
+const leaderAgent = "leader_decision"
 
 // Activity references (the workflows only need the method names).
 var leaderActs *LeaderActivities
@@ -225,13 +231,16 @@ func decide(ctx workflow.Context, model, situation string) (Escalation, error) {
 	if err != nil {
 		return e, err
 	}
-	if _, err := (adkAgent{name: "leader", instruction: leaderSystem, model: model, goal: situation, tools: []tool.Tool{t}, maxCalls: 3}).run(ctx); err != nil {
+	if _, err := (adkAgent{name: leaderAgent, instruction: leaderSystem, model: model, goal: situation, tools: []tool.Tool{t}, maxCalls: 3}).run(ctx); err != nil {
 		return Escalation{}, err
 	}
 	if !decided {
 		return Escalation{}, errors.New("the model made no decision")
 	}
 	if e.Subject == "" || e.Object == "" {
+		if e.Escalate {
+			e.Reflect = true // not enough to name a job: have a spot look
+		}
 		e.Escalate = false
 	}
 	return e, nil
@@ -666,6 +675,24 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 	var situation string
 	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Awareness, obs).Get(ctx, &situation); err != nil {
 		return Report{}, err
+	}
+	// The leader decides. A spot costs far more than a decision, so one is only
+	// started when the decision asks for it.
+	if workflow.GetVersion(ctx, changeDecideFirst, workflow.DefaultVersion, 1) == 1 {
+		e, err := decide(ctx, in.Model, situation)
+		if err != nil {
+			return Report{}, err
+		}
+		if e.Escalate && in.Escalate {
+			report := Report{Kind: KindReflection, Text: e.Reason, Started: escalate(ctx, in, e)}
+			if report.Started != "" {
+				tellTeam(ctx, "Investigating: "+e.Subject+" ("+report.Started+")")
+			}
+			return report, nil
+		}
+		if !e.Reflect {
+			return Report{Kind: KindReflection, Text: e.Reason}, nil
+		}
 	}
 	a, err := startSpot(ctx, KindReflection)
 	if err != nil {
