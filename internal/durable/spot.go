@@ -26,17 +26,18 @@ import (
 const spotSystem = "You are a spot: a worker of alwayson, a read-only Kubernetes triage agent. " +
 	"Use your tools to look at the cluster and at x-ray memory; never guess a fact you can read. " +
 	"You cannot change anything. Report milestones to your leader with report_progress as you go. " +
-	"Answer in plain, short text: what is wrong, the evidence, and what a person should do next. " +
+	"Answer in plain text, at most five short lines: what you found and what a person should do next. " +
 	"A person may write to you while you work: take it into account and answer them in your final answer. " +
 	"Say so when you do not know. "
 
 var tasks = map[string]string{
-	KindReflection: "Task: reflect on the new observations. Check them with your tools and say which belong " +
-		"together, which are noise and which are still breaking something. Your leader decides what to do.",
+	KindReflection: "Task: find the patterns in the issues you are given: what they share, what causes what, what is noise. " +
+		"Check with your tools. Save each pattern worth keeping with the remember tool, type pattern.",
 	KindRCA: "Task: find the root cause of the problem you are given. Early on, give your first hypothesis " +
 		"with report_progress and hypothesis=true, then check it.",
-	KindReasoning: "Task: routine review of the cluster's current state. Report only what needs attention.",
-	KindWatch:     "Task: check whether a known problem is still there, then state your finding with report_verdict.",
+	KindReasoning: "Task: from the issues and patterns you are given, build knowledge that helps decide next time. " +
+		"Save what is worth keeping with the remember tool, type knowledge.",
+	KindWatch: "Task: check whether a known problem is still there, then state your finding with report_verdict.",
 }
 
 type progressArgs struct {

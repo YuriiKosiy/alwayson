@@ -3,52 +3,34 @@ package durable
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
-	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
-	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/functiontool"
 )
 
 // Changes to a workflow's commands are made behind one of these, so that a job
 // started by an earlier release still replays (replay_test.go).
 const (
-	changeSayFailure    = "rca-says-why-it-failed"
-	changeSayUnread     = "rca-says-what-it-did-not-pass-on"
-	changeCheck         = "watch-checks-the-cluster"
-	changeWatchGoesOn   = "watch-goes-on-after-a-failed-check"
-	changeSayLoopFailed = "loops-say-why-they-failed"
-	changeTalk          = "spots-talk-in-rooms"
-	changeQuiet         = "rooms-hold-only-what-matters"
-	changeDecideFirst   = "leader-decides-before-any-spot"
+	changeSayFailure  = "rca-says-why-it-failed"
+	changeSayUnread   = "rca-says-what-it-did-not-pass-on"
+	changeCheck       = "watch-checks-the-cluster"
+	changeWatchGoesOn = "watch-goes-on-after-a-failed-check"
+	changeTalk        = "spots-talk-in-rooms"
+	changeQuiet       = "rooms-hold-only-what-matters"
 )
 
 // maxFailedChecks ends a watch that cannot look any more.
 const maxFailedChecks = 3
 
 const (
-	spotPrefix      = "ao-"
-	maxPending      = 200
-	maxObservations = 40
+	spotPrefix = "ao-"
 	// A spot reports every model and tool call. This long without a word and
 	// the leader wakes it: it may be suspended or restarted.
 	quietSpot = 3 * time.Minute
 	maxWakes  = 5
 )
-
-const leaderSystem = "You are alwayson, the leader of a read-only Kubernetes triage team. " +
-	"First decide from what you are given: escalate when one problem clearly needs a root cause analysis now; " +
-	"reflect when a spot must look at the events before you can tell; neither when it is noise or already handled. " +
-	"You are given new observations, what x-ray memory knows, what is already being worked on and " +
-	"what your reflection spot found. You only decide; spots do the work. " +
-	"Decide whether one problem needs a root cause analysis now, and answer by calling decide exactly once. " +
-	"Escalate only a problem that is still breaking something and that nobody is working on; " +
-	"never start-up noise that has passed."
 
 // leaderAgent is the name the leader's decisions go by, in ego too.
 const leaderAgent = "leader_decision"
@@ -217,33 +199,6 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 		}
 	}
 	return res, nil
-}
-
-// decide is the leader's own ADK agent.
-func decide(ctx workflow.Context, model, situation string) (Escalation, error) {
-	var e Escalation
-	decided := false
-	t, err := functiontool.New(functiontool.Config{Name: "decide", Description: "State your decision."},
-		func(_ agent.Context, in Escalation) (map[string]any, error) {
-			e, decided = in, true
-			return map[string]any{"ok": true}, nil
-		})
-	if err != nil {
-		return e, err
-	}
-	if _, err := (adkAgent{name: leaderAgent, instruction: leaderSystem, model: model, goal: situation, tools: []tool.Tool{t}, maxCalls: 3}).run(ctx); err != nil {
-		return Escalation{}, err
-	}
-	if !decided {
-		return Escalation{}, errors.New("the model made no decision")
-	}
-	if e.Subject == "" || e.Object == "" {
-		if e.Escalate {
-			e.Reflect = true // not enough to name a job: have a spot look
-		}
-		e.Escalate = false
-	}
-	return e, nil
 }
 
 // slug makes a workflow id part out of a namespace and an object name.
@@ -580,162 +535,42 @@ func waitForCheck(ctx workflow.Context, control workflow.ReceiveChannel, every *
 	}
 }
 
-// ReflectionWorkflow gathers observations until they go quiet, then reflects on
-// them once.
-func ReflectionWorkflow(ctx workflow.Context, in ReflectionInput) (Report, error) {
-	pending := in.Pending
-	ch := workflow.GetSignalChannel(ctx, SignalObservations)
-	drain := func() {
-		for {
-			var batch []Observation
-			if !ch.ReceiveAsync(&batch) {
-				return
-			}
-			pending = appendObservations(pending, batch)
-		}
-	}
-
-	deadline := workflow.Now(ctx).Add(in.MaxWait)
-	for {
-		wait := min(in.Quiet, deadline.Sub(workflow.Now(ctx)))
-		if wait <= 0 {
-			break
-		}
-		more := false
-		tctx, cancel := workflow.WithCancel(ctx)
-		sel := workflow.NewSelector(ctx)
-		sel.AddReceive(ch, func(c workflow.ReceiveChannel, _ bool) {
-			var batch []Observation
-			c.Receive(ctx, &batch)
-			pending = appendObservations(pending, batch)
-			more = true
-		})
-		sel.AddFuture(workflow.NewTimer(tctx, wait), func(workflow.Future) {})
-		sel.Select(ctx)
-		cancel()
-		if ctx.Err() != nil {
-			return Report{}, ctx.Err()
-		}
-		if !more {
-			break
-		}
-	}
-	drain()
-	if len(pending) == 0 {
-		return Report{Kind: KindReflection, Skipped: true}, nil
-	}
-
-	report, err := reflectOnce(ctx, in, pending)
-	if err != nil {
-		// Keep the cool-down below, so a broken model is not retried at once.
-		workflow.GetLogger(ctx).Warn("reflection failed", "error", err)
-		report = Report{Kind: KindReflection, Text: "failed: " + errText(err)}
-		sayFailed(ctx, fmt.Sprintf("I could not reflect on %d observations", len(pending)), err)
-	}
-
-	pending = nil
-	if err := workflow.Sleep(ctx, in.MinGap); err != nil {
-		return report, err
-	}
-	drain()
-	if len(pending) > 0 {
-		in.Pending = pending
-		return Report{}, workflow.NewContinueAsNewError(ctx, ReflectionWorkflow, in)
-	}
-	return report, nil
+// ReflectionWorkflow is the periodic pass over what the decisions left: the
+// issues that changed. A spot looks for what they have in common.
+func ReflectionWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) {
+	return pass(ctx, KindReflection, reflectionRoom, "Reflection spot", in)
 }
 
-// escalate starts an RCA for the problem the reflection picked. The RCA runs
-// on after this workflow ends; one that is already open is left alone.
-func escalate(ctx workflow.Context, in ReflectionInput, e Escalation) string {
-	id := "rca-auto-" + slug(e.Namespace, e.Object)
-	cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
-		WorkflowID:               id,
-		TaskQueue:                LeaderQueue,
-		ParentClosePolicy:        enumspb.PARENT_CLOSE_POLICY_ABANDON,
-		WorkflowExecutionTimeout: 2 * time.Hour,
-	})
-	child := workflow.ExecuteChildWorkflow(cctx, RCAWorkflow, RCARequest{
-		Subject: e.Subject, Namespace: e.Namespace, Object: e.Object, Model: in.Model, MaxSteps: in.MaxSteps, Watch: true, Every: in.Every, For: in.For,
-	})
-	if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
-		if temporal.IsWorkflowExecutionAlreadyStartedError(err) {
-			workflow.GetLogger(ctx).Info("already investigating", "workflow", id)
-		} else {
-			workflow.GetLogger(ctx).Warn("RCA not started", "workflow", id, "error", err)
-		}
-		return ""
-	}
-	return id
+// ReasoningWorkflow is the periodic pass over issues and patterns: a spot
+// builds knowledge from them.
+func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) {
+	return pass(ctx, KindReasoning, reasoningRoom, "Reasoning spot", in)
 }
 
-// reflectOnce has a spot reflect on what the leader saw, and the leader decide
-// on that: with what x-ray remembers and what is already running in front of it.
-func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (Report, error) {
-	var situation string
-	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Awareness, obs).Get(ctx, &situation); err != nil {
+// pass gives a spot the material of one loop. Nothing new, no spot. The spot
+// saves what it finds in memory itself and answers briefly in its room.
+func pass(ctx workflow.Context, kind, alias, name string, in ReasoningInput) (Report, error) {
+	var material string
+	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Material, kind, in.Every).Get(ctx, &material); err != nil {
 		return Report{}, err
 	}
-	// The leader decides. A spot costs far more than a decision, so one is only
-	// started when the decision asks for it.
-	if workflow.GetVersion(ctx, changeDecideFirst, workflow.DefaultVersion, 1) == 1 {
-		e, err := decide(ctx, in.Model, situation)
-		if err != nil {
-			return Report{}, err
-		}
-		if e.Escalate && in.Escalate {
-			report := Report{Kind: KindReflection, Text: e.Reason, Started: escalate(ctx, in, e)}
-			if report.Started != "" {
-				tellTeam(ctx, "Investigating: "+e.Subject+" ("+report.Started+")")
-			}
-			return report, nil
-		}
-		if !e.Reflect {
-			return Report{Kind: KindReflection, Text: e.Reason}, nil
-		}
+	if material == "" {
+		return Report{Kind: kind, Skipped: true, Text: "nothing new"}, nil
 	}
-	a, err := startSpot(ctx, KindReflection)
+	a, err := startSpot(ctx, kind)
 	if err != nil {
 		return Report{}, err
 	}
-	if workflow.GetVersion(ctx, changeTalk, workflow.DefaultVersion, 1) == 1 {
-		a.room = openRoom(ctx, reflectionRoom, "Reflection spot")
-	}
-	res, err := a.run(ctx, SpotInput{Kind: KindReflection, Model: in.Model, MaxCalls: in.MaxSteps, Goal: situation}, nil)
-	a.stop(ctx) // free the worker before anything else is started
+	defer a.stop(ctx)
+	a.room = openRoom(ctx, alias, name)
+	res, err := a.run(ctx, SpotInput{Kind: kind, Model: in.Model, MaxCalls: in.MaxSteps, Goal: material}, nil)
 	if err != nil {
 		return Report{}, err
 	}
-	remember(ctx, KindReflection, "cluster", res.Text)
-	// The reflection itself is in the spot's room; the team gets the decisions
-	// that start something.
-	calm := quiet(ctx)
-	team := ""
-	if !calm {
-		team = openRoom(ctx, teamRoom, "alwayson team")
-		if a.talked {
-			post(ctx, team, leaderUser, "Reflection: "+truncate(res.Text, 1500))
-		} else {
-			post(ctx, team, spotUser(a.name), res.Text)
-		}
+	if !a.talked {
+		post(ctx, a.room, spotUser(a.name), res.Text)
 	}
-	report := Report{Kind: KindReflection, Agent: a.name, Text: res.Text, Steps: a.steps}
-	e, err := decide(ctx, in.Model, situation+"\nYour reflection spot found:\n"+truncate(res.Text, 6000))
-	if err != nil {
-		return report, err
-	}
-	if e.Escalate && in.Escalate {
-		report.Started = escalate(ctx, in, e)
-	}
-	switch {
-	case report.Started != "" && calm:
-		tellTeam(ctx, "Investigating: "+e.Subject+" ("+report.Started+")")
-	case report.Started != "":
-		post(ctx, team, leaderUser, "Decision: investigate. "+e.Reason+" ("+report.Started+")")
-	case !calm:
-		post(ctx, team, leaderUser, "Decision: nothing new to start. "+e.Reason)
-	}
-	return report, nil
+	return Report{Kind: kind, Agent: a.name, Text: res.Text, Steps: a.steps}, nil
 }
 
 // quiet is whether this run keeps the rooms to what matters.
@@ -748,9 +583,9 @@ func taskLine(in SpotInput, job string) string {
 	first, _, _ := strings.Cut(in.Goal, "\n")
 	switch in.Kind {
 	case KindReflection:
-		return "Task: check the new cluster events."
+		return "Task: find the patterns in the recent issues."
 	case KindReasoning:
-		return "Task: routine review of the cluster."
+		return "Task: build knowledge from the issues and patterns."
 	case KindWatch:
 		return "Task: is it still broken? " + truncate(strings.TrimPrefix(first, "Problem: "), 160) + " [" + job + "]"
 	}
@@ -760,82 +595,6 @@ func taskLine(in SpotInput, job string) string {
 // tellTeam is the leader speaking to people.
 func tellTeam(ctx workflow.Context, text string) {
 	post(ctx, openRoom(ctx, teamRoom, "alwayson team"), leaderUser, text)
-}
-
-// sayFailed tells the team room about a loop nobody is waiting on.
-func sayFailed(ctx workflow.Context, what string, err error) {
-	if ctx.Err() == nil && workflow.GetVersion(ctx, changeSayLoopFailed, workflow.DefaultVersion, 1) == 1 {
-		post(ctx, openRoom(ctx, teamRoom, "alwayson team"), leaderUser, what+": "+truncate(errText(err), 300))
-	}
-}
-
-// ReasoningWorkflow is the routine pass. It starts a spot only when the
-// leader has something to look at.
-func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) {
-	var snapshot string
-	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Snapshot).Get(ctx, &snapshot); err != nil {
-		return Report{}, err
-	}
-	if snapshot == "" {
-		return Report{Kind: KindReasoning, Skipped: true, Text: "nothing to review"}, nil
-	}
-	a, err := startSpot(ctx, KindReasoning)
-	if err != nil {
-		return Report{}, err
-	}
-	defer a.stop(ctx)
-	if workflow.GetVersion(ctx, changeTalk, workflow.DefaultVersion, 1) == 1 {
-		a.room = openRoom(ctx, reviewRoom, "Review spot")
-	}
-	res, err := a.run(ctx, SpotInput{Kind: KindReasoning, Model: in.Model, MaxCalls: in.MaxSteps, Goal: "Current state:\n" + snapshot}, nil)
-	if err != nil {
-		sayFailed(ctx, "The routine review failed", err)
-		return Report{}, err
-	}
-	text := res.Text
-	remember(ctx, KindReasoning, "cluster", text)
-	if a.talked {
-		if !quiet(ctx) {
-			tellTeam(ctx, "Routine review: "+truncate(text, 1500))
-		}
-	} else {
-		post(ctx, openRoom(ctx, teamRoom, "alwayson team"), spotUser(a.name), text)
-	}
-	return Report{Kind: KindReasoning, Agent: a.name, Text: text, Steps: a.steps}, nil
-}
-
-// appendObservations keeps one entry per object and reason, newest message.
-func appendObservations(have, more []Observation) []Observation {
-	return capObservations(have, more, maxObservations)
-}
-
-// capObservations merges more into have and keeps at most limit. Room is taken
-// from the namespace that has most, so a noisy one cannot push out a quiet one.
-func capObservations(have, more []Observation, limit int) []Observation {
-next:
-	for _, o := range more {
-		for i, h := range have {
-			if h.Kind == o.Kind && h.Namespace == o.Namespace && h.Object == o.Object && h.Reason == o.Reason {
-				have[i] = o
-				continue next
-			}
-		}
-		have = append(have, o)
-	}
-	for len(have) > limit {
-		count := map[string]int{}
-		for _, o := range have {
-			count[o.Namespace]++
-		}
-		drop := 0
-		for i, o := range have {
-			if count[o.Namespace] > count[have[drop].Namespace] {
-				drop = i
-			}
-		}
-		have = slices.Delete(have, drop, drop+1)
-	}
-	return have
 }
 
 func orAll(ns string) string {

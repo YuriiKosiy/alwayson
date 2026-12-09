@@ -10,64 +10,82 @@ import (
 	"k8s.io/client-go/rest"
 	"sort"
 	"strings"
+	"sync/atomic"
+	"time"
 
-	"github.com/triageagent-dev/alwayson/internal/controller"
+	"github.com/triageagent-dev/alwayson/internal/chat"
 	"github.com/triageagent-dev/alwayson/internal/durable"
 	"github.com/triageagent-dev/alwayson/internal/issue"
-	"github.com/triageagent-dev/alwayson/internal/observe"
 	"github.com/triageagent-dev/alwayson/internal/xray"
 )
 
-// observer passes warnings on to the event pipeline and tells the durable
-// leader about them.
-type observer struct {
-	next   controller.WarningHandler
-	leader *durable.Leader
-}
-
-// HandleWarning implements controller.WarningHandler.
-func (o observer) HandleWarning(s controller.Summary) {
-	if o.next != nil {
-		o.next.HandleWarning(s)
+// roomChat answers the team room with the same chat as the web UI.
+func roomChat(engine *atomic.Pointer[chat.Engine]) func(context.Context, []durable.Turn) (string, error) {
+	return func(ctx context.Context, turns []durable.Turn) (string, error) {
+		e := engine.Load()
+		if e == nil {
+			return "", durable.ErrNotReady
+		}
+		history := make([]chat.Message, 0, len(turns))
+		for _, t := range turns {
+			history = append(history, chat.Message{Role: t.Role, Text: t.Text})
+		}
+		var answer, failed strings.Builder
+		err := e.Run(ctx, history, func(ev chat.Event) {
+			switch ev.Type {
+			case "text":
+				answer.WriteString(ev.Text)
+			case "error":
+				failed.WriteString(ev.Text)
+			}
+		})
+		if answer.Len() > 0 {
+			return answer.String(), nil
+		}
+		if failed.Len() > 0 {
+			return failed.String(), nil
+		}
+		return "", err
 	}
-	o.leader.Observe(durable.Observation{
-		Kind: "event", Namespace: s.InvolvedNamespace, Object: s.InvolvedKind + "/" + s.InvolvedName,
-		Reason: s.Reason, Message: s.Message,
-	})
 }
 
-// observeIssues feeds issue changes to the reflection loop.
-func observeIssues(store *issue.Store, leader *durable.Leader) {
-	store.OnChange(func(c issue.ChangeEvent) {
-		for _, id := range c.IssueIDs {
-			iss, ok := store.Get(id)
-			if !ok {
+// webRoom is the team room as the web UI's chat sees it.
+type webRoom struct{ leader *durable.Leader }
+
+func (r webRoom) History(ctx context.Context) ([]chat.Message, error) {
+	turns, err := r.leader.RoomHistory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]chat.Message, 0, len(turns))
+	for _, t := range turns {
+		out = append(out, chat.Message{Role: t.Role, Text: t.Text})
+	}
+	return out, nil
+}
+
+func (r webRoom) Mirror(ctx context.Context, question, answer string) error {
+	return r.leader.Mirror(ctx, question, answer)
+}
+
+// recentIssues is what the loops work on: the issues that changed within since.
+func recentIssues(store *issue.Store) func(time.Duration) string {
+	return func(since time.Duration) string {
+		var lines []string
+		for _, iss := range store.List() {
+			if time.Since(iss.Updated) > since {
 				continue
 			}
-			leader.Observe(durable.Observation{
-				Kind: "issue", Object: iss.ID + " " + iss.Key.Service, Reason: string(c.Kind),
-				Message: fmt.Sprintf("severity %s, %d events", iss.Severity, len(iss.Events)),
-			})
+			note := ""
+			if n := len(iss.Events); n > 0 {
+				note = truncateLine(iss.Events[n-1].Note, 200)
+			}
+			lines = append(lines, fmt.Sprintf("%s %s %s %s/%s severity %s, %s, %d events: %s", iss.ID, issue.StatusOf(iss),
+				iss.Key.Service, iss.Key.InvolvedNamespace, iss.Key.InvolvedName, iss.Severity, iss.Key.Reason, len(iss.Events), note))
 		}
-	})
-}
-
-// snapshot is what the routine reasoning pass looks at.
-func snapshot(store *issue.Store, events *observe.EventBuffer) string {
-	var lines []string
-	for _, iss := range store.List() {
-		if issue.StatusOf(iss) == issue.StatusOpen {
-			lines = append(lines, fmt.Sprintf("issue %s %s severity %s, %d events", iss.ID, iss.Key.Service, iss.Severity, len(iss.Events)))
-		}
+		sort.Strings(lines)
+		return strings.Join(lines, "\n")
 	}
-	for i, e := range events.Query(observe.EventQuery{Limit: 30}) {
-		if i >= 30 {
-			break
-		}
-		lines = append(lines, fmt.Sprintf("warning %s %s", e.Reason, truncateLine(e.Message, 200)))
-	}
-	sort.Strings(lines)
-	return strings.Join(lines, "\n")
 }
 
 func truncateLine(s string, n int) string {

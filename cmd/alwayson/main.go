@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -196,9 +197,8 @@ func run() error {
 		Dur("decisionTimeout", cfg.DecisionTimeout).
 		Msg("event pipeline")
 
-	// With Temporal, reflection is the durable workflow, not the in-process loop.
-	reflectionOn := cfg.Reflection && durableOpts.Address == "" && pipelineOn && cfg.Gemini && gem != nil
-	if cfg.Reflection && durableOpts.Address == "" && !reflectionOn {
+	reflectionOn := cfg.Reflection && pipelineOn && cfg.Gemini && gem != nil
+	if cfg.Reflection && !reflectionOn {
 		log.Info().Bool("pipeline", pipelineOn).Bool("gemini", cfg.Gemini).Msg("reflection needs --gemini and the x-ray pipeline; reflection off")
 	}
 	var ruleStore *rules.Store
@@ -255,7 +255,7 @@ func run() error {
 	if xr != nil {
 		mem = xr
 	}
-	tracker := usage.New(usage.Config{
+	usageConfig := usage.Config{
 		Defaults:       defaults,
 		PerModel:       perModel,
 		Prices:         prices,
@@ -266,7 +266,12 @@ func run() error {
 		Memory:         mem,
 		Location:       time.Local,
 		Log:            log,
-	})
+	}
+	if durableOpts.Address != "" {
+		// No traces, no spend: also for the calls this process makes itself.
+		usageConfig.Gate, usageConfig.Observe = durable.Spend(ctx, durableOpts)
+	}
+	tracker := usage.New(usageConfig)
 	if err := tracker.Load(ctx); err != nil {
 		log.Warn().Err(err).Str("component", "usage").Msg("could not load usage from x-ray memory; counting in process memory until the next successful flush")
 	}
@@ -298,9 +303,10 @@ func run() error {
 		}
 	}
 
+	var engine atomic.Pointer[chat.Engine]
 	var leader *durable.Leader
 	if durableOpts.Address != "" {
-		deps := durable.LeaderDeps{Snapshot: func() string { return snapshot(store, evbuf) }}
+		deps := durable.LeaderDeps{Issues: recentIssues(store)}
 		if xr != nil {
 			deps.Remember = xr.Remember
 			deps.Recall = recallNotes(xr)
@@ -317,9 +323,8 @@ func run() error {
 			}
 			deps.KeepToken = keep
 		}
+		deps.Chat = roomChat(&engine)
 		leader = durable.StartLeader(ctx, durableOpts, deps)
-		observeIssues(store, leader)
-		warningHandler = observer{next: warningHandler, leader: leader}
 	}
 
 	if cfg.MCPListen != "" {
@@ -329,8 +334,17 @@ func run() error {
 			srv.AddRunner(leader.Tools(nil))
 			tools = leader.Tools(tools) // chat and voice
 		}
+		runner := tools
+		if runner == nil {
+			runner = srv.Internal()
+		}
+		engine.Store(newEngine(ctx, cfg, log, gem, xr, runner))
 		if cfg.UI {
-			srv.Handle("/", newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker, tools))
+			var room ui.Room
+			if leader != nil && durableOpts.MatrixURL != "" {
+				room = webRoom{leader}
+			}
+			srv.Handle("/", newUI(ctx, cfg, log, gem, engine.Load(), sources, store, workspace, tracker, runner, room))
 		}
 		if leader != nil {
 			srv.Handle("/api/durable/", leader.Handler())
@@ -356,28 +370,9 @@ func run() error {
 	return ctrl.Run(ctx)
 }
 
-// newUI builds the web UI handler: JSON views over the in-process MCP tools,
-// chat on --chat-model and voice on the Live model (both need --gemini), with
-// the chat/voice system prompt from x-ray memory.
-func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client,
-	srv *mcpserver.Server, sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker, tools mcpserver.ToolRunner) http.Handler {
-	if tools == nil {
-		tools = srv.Internal()
-	}
-	opts := ui.Options{
-		Tools:       tools,
-		Services:    sources.Services,
-		Catalog:     sources.Services,
-		Events:      sources.Events,
-		Issues:      store,
-		ChatModel:   cfg.ChatModel,
-		ChatTimeout: 2 * cfg.ChatTimeout,
-		VoiceModel:  firstNonEmpty(cfg.VoiceModel, cfg.GeminiLiveModel),
-		Usage:       tracker,
-		Workspace:   workspace,
-		Version:     version.Version,
-		Log:         log,
-	}
+// newEngine is the chat of the web UI and of the team room, on --chat-model
+// (needs --gemini), with its system prompt from x-ray memory.
+func newEngine(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client, tools mcpserver.ToolRunner) *chat.Engine {
 	engine := &chat.Engine{Model: cfg.ChatModel, Tools: tools, Log: log}
 	if xr != nil {
 		engine.Memory = xr
@@ -389,13 +384,35 @@ func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemi
 	}
 	if cfg.Gemini && gem != nil {
 		engine.LLM = llm.Gemini{Client: gem, Timeout: cfg.ChatTimeout, Log: log, Name: "chat"}
-		opts.Chat = engine
+	}
+	return engine
+}
+
+// newUI builds the web UI handler: JSON views over the in-process MCP tools,
+// chat on the engine and voice on the Live model (both need --gemini).
+func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, engine *chat.Engine,
+	sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker, tools mcpserver.ToolRunner, room ui.Room) http.Handler {
+	opts := ui.Options{
+		Tools:       tools,
+		Services:    sources.Services,
+		Catalog:     sources.Services,
+		Events:      sources.Events,
+		Issues:      store,
+		Chat:        engine, // also the tools for the views; without --gemini chat reports disabled
+		Room:        room,
+		ChatModel:   cfg.ChatModel,
+		ChatTimeout: 2 * cfg.ChatTimeout,
+		VoiceModel:  firstNonEmpty(cfg.VoiceModel, cfg.GeminiLiveModel),
+		Usage:       tracker,
+		Workspace:   workspace,
+		Version:     version.Version,
+		Log:         log,
+	}
+	if cfg.Gemini && gem != nil {
 		model := opts.VoiceModel
 		opts.Live = func(ctx context.Context, lc *genai.LiveConnectConfig) (ui.LiveSession, error) {
 			return gem.ConnectLiveModel(ctx, model, lc)
 		}
-	} else {
-		opts.Chat = engine // tools for the views; chat/voice report disabled
 	}
 	log.Info().Str("component", "ui").Str("listen", cfg.MCPListen).Bool("chat", engine.LLM != nil).Str("chat_model", cfg.ChatModel).
 		Bool("voice", opts.Live != nil).Str("voice_model", opts.VoiceModel).Str("prompt_key", cfg.ChatPromptKey).Msg("web UI enabled")

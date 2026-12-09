@@ -74,9 +74,8 @@ func (s *stubs) Remove(context.Context, string) error       { return nil }
 func (s *stubs) Remember(context.Context, string, string, string, string) error {
 	return nil
 }
-func (s *stubs) Snapshot(context.Context) (string, error) { return "one made-up warning", nil }
-func (s *stubs) Awareness(context.Context, []Observation) (string, error) {
-	return "made-up situation", nil
+func (s *stubs) Material(context.Context, string, time.Duration) (string, error) {
+	return "Issues:\niss-1 demo-web", nil
 }
 func (s *stubs) OpenRoom(context.Context, string, string) (string, error) { return "!room", nil }
 func (s *stubs) Post(context.Context, string, string, string) error       { return nil }
@@ -167,14 +166,11 @@ func TestRecordHistories(t *testing.T) {
 	require.NoError(t, asked.Get(ctx, nil))
 	save("rca-with-message", "rec-asked")
 
-	refl, err := c.SignalWithStartWorkflow(ctx, "rec-reflection", SignalObservations, []Observation{{Kind: "event", Namespace: "demo", Object: "Pod/web", Reason: "BackOff", Message: "made up"}},
-		client.StartWorkflowOptions{ID: "rec-reflection", TaskQueue: LeaderQueue}, ReflectionWorkflow,
-		ReflectionInput{Model: fake, Quiet: time.Second, MaxWait: 5 * time.Second, MinGap: time.Second, Escalate: true})
-	require.NoError(t, err)
+	refl := run("rec-reflection", ReflectionWorkflow, ReasoningInput{Model: fake, Every: 10 * time.Minute})
 	require.NoError(t, refl.Get(ctx, nil))
 	save("reflection", "rec-reflection")
 
-	reason := run("rec-reasoning", ReasoningWorkflow, ReasoningInput{Model: fake})
+	reason := run("rec-reasoning", ReasoningWorkflow, ReasoningInput{Model: fake, Every: 30 * time.Minute})
 	require.NoError(t, reason.Get(ctx, nil))
 	save("reasoning", "rec-reasoning")
 }

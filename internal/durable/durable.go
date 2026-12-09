@@ -27,8 +27,8 @@ import (
 const (
 	LeaderQueue        = "alwayson-leader"
 	ReasoningSchedule  = "alwayson-reasoning"
+	ReflectionSchedule = "alwayson-reflection"
 	SpotWorkflowName   = "SpotWorkflow"
-	SignalObservations = "observations"
 	SignalProgress     = "progress"
 	SignalWatch        = "watch"
 	QueryStatus        = "status"
@@ -65,25 +65,6 @@ type Progress struct {
 	Note       string
 	Hypothesis bool
 	Say        bool // the spot's own words, to be posted in the job's room
-}
-
-// Escalation is the leader's decision about starting an RCA.
-type Escalation struct {
-	Escalate  bool   `json:"escalate,omitempty" jsonschema:"true to start a root cause analysis"`
-	Reflect   bool   `json:"reflect,omitempty" jsonschema:"true when a spot must look at the events before you can tell"`
-	Namespace string `json:"namespace,omitempty" jsonschema:"namespace of the broken object"`
-	Object    string `json:"object,omitempty" jsonschema:"Kind/name of the broken object"`
-	Subject   string `json:"subject,omitempty" jsonschema:"the problem in one sentence"`
-	Reason    string `json:"reason" jsonschema:"why, in one or two sentences"`
-}
-
-// Observation is a cluster event or issue change that may be worth a look.
-type Observation struct {
-	Kind      string // event or issue
-	Namespace string
-	Object    string
-	Reason    string
-	Message   string
 }
 
 // Step is one thing a spot reported, for the status query.
@@ -145,21 +126,9 @@ type WatchControl struct {
 	Every time.Duration
 }
 
-// ReflectionInput configures one accumulate-then-decide run.
-type ReflectionInput struct {
-	Quiet    time.Duration // decide after this long without a new observation
-	MaxWait  time.Duration // decide at the latest this long after the first one
-	MinGap   time.Duration // no second decision sooner than this
-	Model    string
-	MaxSteps int
-	Pending  []Observation
-	Escalate bool          // may start an RCA
-	Every    time.Duration // for that RCA's watch
-	For      time.Duration
-}
-
-// ReasoningInput configures one scheduled pass.
+// ReasoningInput configures one scheduled pass, of reflection or reasoning.
 type ReasoningInput struct {
+	Every    time.Duration // how often the loop runs: what changed in that time is new
 	Model    string
 	MaxSteps int
 }

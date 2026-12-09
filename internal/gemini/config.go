@@ -51,9 +51,18 @@ type Resolved struct {
 	Config   *genai.ClientConfig
 }
 
-// APIKeyFromEnv returns GEMINI_API_KEY, or empty if it is unset.
+// APIKeyFromEnv returns GEMINI_API_KEY, or the content of the file named by
+// GEMINI_API_KEY_FILE, or empty.
 func APIKeyFromEnv() string {
-	return strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	if k := strings.TrimSpace(os.Getenv("GEMINI_API_KEY")); k != "" {
+		return k
+	}
+	if f := os.Getenv("GEMINI_API_KEY_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return ""
 }
 
 // lookupGcloudProject is replaced in tests.

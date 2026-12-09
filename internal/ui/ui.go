@@ -53,6 +53,12 @@ type EventLister interface {
 	List() []observe.EventRecord
 }
 
+// Room is the chat room the web chat is joined to.
+type Room interface {
+	History(ctx context.Context) ([]chat.Message, error)
+	Mirror(ctx context.Context, question, answer string) error
+}
+
 // Options configure the UI.
 type Options struct {
 	Tools       Tools
@@ -62,6 +68,7 @@ type Options struct {
 	Issues      IssueLister
 	Events      EventLister
 	Chat        *chat.Engine // nil disables chat
+	Room        Room         // optional
 	ChatModel   string
 	ChatTimeout time.Duration // whole chat request, default 4m
 	Live        LiveDialer    // nil disables voice
@@ -108,6 +115,7 @@ func Handler(o Options) http.Handler {
 	mux.HandleFunc("GET /api/graph", o.graph)
 	mux.HandleFunc("GET /api/usage", o.usage)
 	mux.HandleFunc("POST /api/chat", o.chat)
+	mux.HandleFunc("GET /api/chat/history", o.history)
 	mux.HandleFunc("GET /api/voice", o.voice)
 	return mux
 }
@@ -425,7 +433,11 @@ func (o Options) chat(w http.ResponseWriter, r *http.Request) {
 	flusher.Flush()
 	ctx, cancel := context.WithTimeout(r.Context(), o.ChatTimeout)
 	defer cancel()
+	var answer strings.Builder
 	emit := func(ev chat.Event) {
+		if ev.Type == "text" {
+			answer.WriteString(ev.Text)
+		}
 		b, err := json.Marshal(ev)
 		if err != nil {
 			return
@@ -440,6 +452,27 @@ func (o Options) chat(w http.ResponseWriter, r *http.Request) {
 		ev = o.Log.Warn().Err(err).Int("messages", len(req.Messages))
 	}
 	ev.Msg("chat request")
+	if o.Room != nil && answer.Len() > 0 && len(req.Messages) > 0 {
+		mctx, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		if err := o.Room.Mirror(mctx, req.Messages[len(req.Messages)-1].Text, answer.String()); err != nil {
+			o.Log.Warn().Err(err).Msg("chat not copied into the room")
+		}
+	}
+}
+
+// history is the room's conversation, so the web chat shows what was said there.
+func (o Options) history(w http.ResponseWriter, r *http.Request) {
+	msgs := []chat.Message{}
+	if o.Room != nil {
+		got, err := o.Room.History(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
+		}
+		msgs = append(msgs, got...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "joined": o.Room != nil})
 }
 
 func firstNonEmpty(ss ...string) string {

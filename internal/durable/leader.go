@@ -10,7 +10,6 @@ import (
 	"github.com/triageagent-dev/alwayson/internal/matrix"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,15 +24,15 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
-const reflectionID = "alwayson-reflection"
-
 // LeaderDeps are what the leader gives the workflows.
 type LeaderDeps struct {
 	Remember func(ctx context.Context, text, title, typ, about, ttl string, extra map[string]string) error
-	Snapshot func() string                                             // open issues and recent warnings; empty: nothing to review
-	Recall   func(ctx context.Context, query string) ([]string, error) // x-ray memory
-	Tasks    Tasks                                                     // nil: ax-server at --ax-server
-	Decide   Decider                                                   // nil: the model
+	// Issues describes the issues that changed within since; empty when none did.
+	Issues func(since time.Duration) string
+	Recall func(ctx context.Context, query string) ([]string, error) // x-ray memory
+	Tasks  Tasks                                                     // nil: ax-server at --ax-server
+	// Chat answers the team room.
+	Chat func(context.Context, []Turn) (string, error)
 	// KeepToken stores the access token where the spots' egress reads it.
 	KeepToken func(ctx context.Context, token string) error
 	Check     ObjectChecker // nil: a watch has only the spot's word
@@ -47,35 +46,6 @@ type LeaderActivities struct {
 	client client.Client
 	matrix *matrix.Client // nil: no messenger
 	traces *traces        // nil only in tests
-}
-
-// Awareness is what the leader decides on: the observations, what x-ray
-// remembers about them and what is running in Temporal.
-func (a *LeaderActivities) Awareness(ctx context.Context, obs []Observation) (string, error) {
-	var b strings.Builder
-	b.WriteString("New observations:\n")
-	var query []string
-	for _, o := range obs {
-		fmt.Fprintf(&b, "- %s %s/%s %s: %s\n", o.Kind, o.Namespace, o.Object, o.Reason, o.Message)
-		if len(query) < 8 {
-			query = append(query, o.Namespace+" "+o.Object+" "+o.Reason)
-		}
-	}
-	b.WriteString("\nWhat x-ray memory knows:\n")
-	if a.deps.Recall == nil {
-		b.WriteString("(x-ray is not connected)\n")
-	} else if notes, err := a.deps.Recall(ctx, strings.Join(query, "; ")); err != nil {
-		fmt.Fprintf(&b, "(recall failed: %s)\n", truncate(err.Error(), 200))
-	} else if len(notes) == 0 {
-		b.WriteString("(nothing)\n")
-	} else {
-		for _, n := range notes {
-			fmt.Fprintf(&b, "- %s\n", truncate(strings.ReplaceAll(n, "\n", " "), 600))
-		}
-	}
-	b.WriteString("\nAlready being worked on:\n")
-	b.WriteString(a.running(ctx))
-	return truncate(b.String(), 12000), nil
 }
 
 // running lists the open investigations and watches with how far they are.
@@ -152,9 +122,25 @@ func (a *LeaderActivities) Suspend(ctx context.Context, name string) error {
 	return a.deps.Tasks.Suspend(ctx, name)
 }
 
-// Remove deletes the spot's task. A task that is gone is fine.
+// keepFinished is how many finished spots stay, suspended, to be seen in AX Studio.
+const keepFinished = 10
+
+// Remove ends a spot: it is suspended, which frees its worker, and the oldest
+// of the finished ones are deleted. A spot that cannot be suspended is deleted.
 func (a *LeaderActivities) Remove(ctx context.Context, name string) error {
-	return a.deps.Tasks.Delete(ctx, name)
+	if err := a.deps.Tasks.Suspend(ctx, name); err != nil {
+		return a.deps.Tasks.Delete(ctx, name)
+	}
+	done, err := a.deps.Tasks.Finished(ctx, spotPrefix)
+	if err != nil {
+		return err
+	}
+	for _, old := range done[:max(0, len(done)-keepFinished)] {
+		if err := a.deps.Tasks.Delete(ctx, old); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Check asks the cluster about an object, so that "resolved" does not rest on a
@@ -203,12 +189,25 @@ func (a *LeaderActivities) Remember(ctx context.Context, kind, about, workflowID
 	return err
 }
 
-// Snapshot describes what the leader currently sees.
-func (a *LeaderActivities) Snapshot(context.Context) (string, error) {
-	if a.deps.Snapshot == nil {
+// Material is what one loop works on: for reflection the issues that changed,
+// for reasoning those and the patterns in memory. Empty means nothing is new.
+func (a *LeaderActivities) Material(ctx context.Context, kind string, since time.Duration) (string, error) {
+	if a.deps.Issues == nil {
 		return "", nil
 	}
-	return truncate(a.deps.Snapshot(), 8000), nil
+	issues := a.deps.Issues(since)
+	if issues == "" {
+		return "", nil
+	}
+	out := "Issues:\n" + issues
+	if kind == KindReasoning && a.deps.Recall != nil {
+		notes, err := a.deps.Recall(ctx, "pattern")
+		if err != nil {
+			return "", err
+		}
+		out += "\n\nPatterns in memory:\n" + strings.Join(notes, "\n")
+	}
+	return truncate(out, 8000), nil
 }
 
 // Leader starts the loops. It is usable at once: until Temporal answers,
@@ -217,12 +216,8 @@ type Leader struct {
 	o      Options
 	client atomic.Pointer[clientHolder]
 
-	mu      sync.Mutex
-	pending []Observation // seen and not yet sent to the reflection loop
-	arrived chan struct{}
-
 	traces     *traces // nil only in tests
-	decider    Decider
+	chat       func(context.Context, []Turn) (string, error)
 	activities *LeaderActivities
 }
 
@@ -234,10 +229,7 @@ var ErrNotReady = errors.New("temporal is not connected yet")
 // StartLeader runs the leader's worker, the reasoning schedule and the
 // observation feed in the background until ctx ends.
 func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
-	l := &Leader{o: o, arrived: make(chan struct{}, 1), decider: deps.Decide}
-	if l.decider == nil {
-		l.decider = genaiDecider
-	}
+	l := &Leader{o: o, chat: deps.Chat}
 	t, err := newTraces(o)
 	if err != nil {
 		o.Log.Error().Err(err).Str("component", "durable").Msg("no traces, no spend: the loops are off")
@@ -283,9 +275,6 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 			config.Models = map[string]googleadk.ModelFactory{o.Model: func(ctx context.Context, name string) (model.LLM, error) {
 				return claudeModel(ctx, name, auth)
 			}}
-			if deps.Decide == nil {
-				l.decider = modelDecider(func(ctx context.Context, name string) (model.LLM, error) { return claudeModel(ctx, name, auth) })
-			}
 			if deps.KeepToken != nil {
 				go auth.publish(ctx, deps.KeepToken, func(err error) {
 					o.Log.Warn().Err(err).Str("component", "durable").Msg("access token for the spots not renewed")
@@ -326,96 +315,45 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		if messenger != nil {
 			go l.listen(ctx, c, messenger)
 		}
-		l.feed(ctx, c)
+		<-ctx.Done()
 	}()
 	return l
 }
 
-// ensureSchedule makes the reasoning schedule match the flag.
+// ensureSchedules sets the two loops. An interval of 0 turns a loop off.
 func (l *Leader) ensureSchedule(ctx context.Context, c client.Client) error {
-	sc := c.ScheduleClient()
-	err := sc.GetHandle(ctx, ReasoningSchedule).Delete(ctx)
-	var notFound *serviceerror.NotFound
-	if err != nil && !errors.As(err, &notFound) {
-		return err
-	}
-	if l.o.ReasoningInterval <= 0 {
-		return nil
-	}
-	_, err = sc.Create(ctx, client.ScheduleOptions{
-		ID:      ReasoningSchedule,
-		Spec:    client.ScheduleSpec{Intervals: []client.ScheduleIntervalSpec{{Every: l.o.ReasoningInterval}}},
-		Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
-		Action: &client.ScheduleWorkflowAction{
-			ID:        "alwayson-reasoning",
-			Workflow:  ReasoningWorkflow,
-			Args:      []any{ReasoningInput{Model: l.o.Model, MaxSteps: l.o.MaxSteps}},
-			TaskQueue: LeaderQueue,
-		},
-	})
-	return err
-}
-
-// Observe queues an observation for the reflection loop. It never blocks.
-func (l *Leader) Observe(o Observation) {
-	o.Message = truncate(o.Message, 300)
-	l.mu.Lock()
-	l.pending = capObservations(l.pending, []Observation{o}, maxPending)
-	l.mu.Unlock()
-	l.notify()
-}
-
-func (l *Leader) notify() {
-	select {
-	case l.arrived <- struct{}{}:
-	default:
-	}
-}
-
-// feed sends observations in batches, so that a burst of events is a few
-// signals and one reflection. A batch Temporal did not take is sent again.
-func (l *Leader) feed(ctx context.Context, c client.Client) {
-	sleep := func(d time.Duration) bool {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-time.After(d):
-			return true
+	for _, loop := range []struct {
+		id    string
+		every time.Duration
+		run   any
+	}{
+		{ReflectionSchedule, l.o.SpotReflectionInterval, ReflectionWorkflow},
+		{ReasoningSchedule, l.o.ReasoningInterval, ReasoningWorkflow},
+	} {
+		sc := c.ScheduleClient()
+		err := sc.GetHandle(ctx, loop.id).Delete(ctx)
+		var notFound *serviceerror.NotFound
+		if err != nil && !errors.As(err, &notFound) {
+			return err
 		}
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-l.arrived:
-		}
-		if !sleep(2 * time.Second) {
-			return
-		}
-		l.mu.Lock()
-		batch := l.pending
-		l.pending = nil
-		l.mu.Unlock()
-		if len(batch) == 0 {
+		if loop.every <= 0 {
 			continue
 		}
-		_, err := c.SignalWithStartWorkflow(ctx, reflectionID, SignalObservations, batch,
-			client.StartWorkflowOptions{ID: reflectionID, TaskQueue: LeaderQueue}, ReflectionWorkflow, ReflectionInput{
-				Model: l.o.Model,
-				Quiet: l.o.ReflectionQuiet, MaxWait: l.o.ReflectionMaxWait, MinGap: l.o.ReflectionMinGap, MaxSteps: l.o.MaxSteps,
-				Escalate: l.o.Escalate, Every: l.o.WatchEvery, For: l.o.WatchFor,
-			})
-		if err != nil {
-			l.o.Log.Warn().Err(err).Str("component", "durable").Int("observations", len(batch)).Msg("reflection signal failed; will send again")
-			l.mu.Lock()
-			l.pending = capObservations(batch, l.pending, maxPending)
-			l.mu.Unlock()
-			if !sleep(10 * time.Second) {
-				return
-			}
-			l.notify()
+		if _, err := sc.Create(ctx, client.ScheduleOptions{
+			ID:      loop.id,
+			Spec:    client.ScheduleSpec{Intervals: []client.ScheduleIntervalSpec{{Every: loop.every}}},
+			Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+			Action: &client.ScheduleWorkflowAction{
+				ID:        loop.id,
+				Workflow:  loop.run,
+				Args:      []any{ReasoningInput{Model: l.o.Model, MaxSteps: l.o.MaxSteps, Every: loop.every}},
+				TaskQueue: LeaderQueue,
+			},
+		}); err != nil {
+			return err
 		}
 	}
+	return nil
 }
 
 func (l *Leader) conn() (client.Client, error) {

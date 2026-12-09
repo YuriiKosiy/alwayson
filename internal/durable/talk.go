@@ -21,7 +21,7 @@ import (
 const (
 	busRoomPrefix  = "bus-"
 	reflectionRoom = busRoomPrefix + "reflection"
-	reviewRoom     = busRoomPrefix + "review"
+	reasoningRoom  = busRoomPrefix + "reasoning"
 	rcaRoom        = busRoomPrefix + "rca"
 )
 
@@ -31,9 +31,6 @@ func roleOf(task string) string {
 	parts := strings.Split(task, "-")
 	if len(parts) < 2 {
 		return "worker"
-	}
-	if parts[1] == KindReasoning {
-		return "review"
 	}
 	return parts[1]
 }

@@ -144,7 +144,7 @@ func (l *Leader) listen(ctx context.Context, c client.Client, m *matrix.Client) 
 		if !ready {
 			err := m.EnsureUser(ctx, leaderUser, "alwayson (leader)")
 			if err == nil {
-				_, err = m.EnsureRoom(ctx, leaderUser, teamRoom, "alwayson team", "Reflections and decisions. Write here to ask for an investigation.", l.o.MatrixOperator)
+				_, err = m.EnsureRoom(ctx, leaderUser, teamRoom, "alwayson team", "The same chat as the web UI.", l.o.MatrixOperator)
 			}
 			if err == nil {
 				since, err = m.LoadSince(ctx, leaderUser)
@@ -198,7 +198,15 @@ func (l *Leader) deliver(ctx context.Context, c client.Client, m *matrix.Client,
 	}
 	switch {
 	case alias == teamRoom:
-		said, err := l.hear(ctx, shortHash(msg.ID), msg.Body)
+		past, err := m.History(ctx, leaderUser, msg.Room, historyLen)
+		if err != nil {
+			return err
+		}
+		conversation := turns(past, l.o.MatrixOperator)
+		if n := len(conversation); n == 0 || conversation[n-1].Text != msg.Body {
+			conversation = append(conversation, Turn{"user", msg.Body})
+		}
+		said, err := l.hear(ctx, conversation)
 		if errors.Is(err, ErrNotReady) {
 			return err
 		}

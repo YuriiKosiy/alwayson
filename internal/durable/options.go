@@ -28,15 +28,12 @@ type Options struct {
 	KubeToken    string // file with the token a spot reads the cluster with
 	KubeCA       string // file with the cluster CA
 
-	ReasoningInterval time.Duration
-	ReflectionQuiet   time.Duration
-	ReflectionMaxWait time.Duration
-	ReflectionMinGap  time.Duration
-	MaxSteps          int
-	Model             string
-	Escalate          bool
-	WatchEvery        time.Duration
-	WatchFor          time.Duration
+	ReasoningInterval      time.Duration
+	SpotReflectionInterval time.Duration
+	MaxSteps               int
+	Model                  string
+	WatchEvery             time.Duration
+	WatchFor               time.Duration
 
 	MatrixURL         string
 	MatrixServerName  string
@@ -73,11 +70,8 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.TaskTemplate, "agent-task-template", "", "file with the AX objects of one spot; __NAME__, __KUBE_TOKEN__ and __KUBE_CA_DATA__ are filled in")
 	fs.StringVar(&o.KubeToken, "agent-kube-token", "", "file with the ServiceAccount token given to spots")
 	fs.StringVar(&o.KubeCA, "agent-kube-ca", "", "file with the cluster CA given to spots")
-	fs.DurationVar(&o.ReasoningInterval, "reasoning-interval", 30*time.Minute, "how often the routine reasoning pass runs; 0 turns it off")
-	fs.DurationVar(&o.ReflectionQuiet, "observe-quiet", 45*time.Second, "reflect after this long without a new observation")
-	fs.DurationVar(&o.ReflectionMaxWait, "observe-max-wait", 5*time.Minute, "reflect at the latest this long after the first observation")
-	fs.DurationVar(&o.ReflectionMinGap, "observe-min-gap", 15*time.Minute, "shortest time between two reflection runs")
-	fs.BoolVar(&o.Escalate, "observe-escalate", true, "let a reflection start an RCA for a problem that is still breaking something")
+	fs.DurationVar(&o.ReasoningInterval, "reasoning-interval", 30*time.Minute, "how often a spot builds knowledge from issues and patterns; 0 turns it off")
+	fs.DurationVar(&o.SpotReflectionInterval, "spot-reflection-interval", 10*time.Minute, "how often a spot looks for patterns in the issues that changed; 0 turns it off")
 	fs.DurationVar(&o.WatchEvery, "watch-every", defaultWatchEvery, "time between two checks of a watch")
 	fs.DurationVar(&o.WatchFor, "watch-for", defaultWatchFor, "longest a watch runs")
 	fs.StringVar(&o.MatrixURL, "matrix-url", "", "Matrix server the leader is the application service of; set it to have a room per job")

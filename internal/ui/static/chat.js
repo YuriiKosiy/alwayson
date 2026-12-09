@@ -68,6 +68,30 @@ export function mountChat(root, config, hooks = {}) {
   }
 
   let busy = false;
+  // The chat is the team room too: show what is said there.
+  let seen = '';
+  let joined = true;
+  const syncRoom = async () => {
+    if (busy || voice || !joined) return;
+    try {
+      const data = await api.chatHistory();
+      joined = data.joined;
+      const msgs = data.messages || [];
+      const mark = JSON.stringify(msgs);
+      if (!joined || mark === seen || busy) return;
+      seen = mark;
+      log.replaceChildren();
+      history.length = 0;
+      for (const m of msgs) {
+        history.push(m);
+        if (m.role === 'model') addModel(m.text);
+        else add('user', m.text);
+      }
+    } catch { /* the room is not up yet */ }
+  };
+  setTimeout(syncRoom, 0);
+  setInterval(syncRoom, 5000);
+
   function syncSend() {
     const empty = !input.value.trim();
     sendBtn.disabled = !config.chat || busy || empty;

@@ -26,6 +26,7 @@ import (
 	axv1 "github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/triageagent-dev/alwayson/internal/matrix"
 	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
@@ -157,52 +158,6 @@ func TestLeaderWakesAQuietSpot(t *testing.T) {
 	e.AssertNumberOfCalls(t, "Spawn", 4)
 }
 
-func TestSpotReflectsAndTheLeaderDecides(t *testing.T) {
-	e := env(t, call("decide", map[string]any{"reflect": true, "reason": "cannot tell"}), text("ok"), text("ego is still failing"), call("decide", map[string]any{"escalate": true, "namespace": "ego", "object": "HelmRelease/ego", "subject": "chart not found", "reason": "still failing"}), text("done"))
-	spawns(e)
-	remembers(e)
-	var seen []Observation
-	e.OnActivity(leaderActs.Awareness, mock.Anything, mock.Anything).Return(
-		func(_ context.Context, obs []Observation) (string, error) { seen = obs; return "situation", nil })
-	var asked RCARequest
-	e.OnWorkflow(RCAWorkflow, mock.Anything, mock.Anything).Return(
-		func(_ workflow.Context, r RCARequest) (Report, error) { asked = r; return Report{}, nil })
-	a := Observation{Kind: "event", Namespace: "ego", Object: "HelmChart/ego", Reason: "ChartPullError", Message: "1"}
-	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalObservations, []Observation{a}) }, 0)
-	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalObservations, []Observation{a}) }, 20*time.Second)
-
-	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: 45 * time.Second, MaxWait: 5 * time.Minute, MinGap: time.Minute, Model: fake, Escalate: true})
-
-	require.NoError(t, e.GetWorkflowError())
-	var r Report
-	require.NoError(t, e.GetWorkflowResult(&r))
-	require.Len(t, seen, 1)
-	require.Equal(t, "ego is still failing", r.Text)
-	require.True(t, strings.HasPrefix(r.Agent, "ao-reflection-"))
-	e.AssertCalled(t, "Remove", mock.Anything, r.Agent)
-	require.Equal(t, "rca-auto-ego-helmrelease-ego", r.Started)
-	require.Equal(t, "chart not found", asked.Subject)
-	require.Equal(t, fake, asked.Model)
-	require.True(t, asked.Watch)
-}
-
-func TestTheLeaderDecidesBeforeAnySpot(t *testing.T) {
-	e := env(t, call("decide", map[string]any{"escalate": false, "reason": "start-up noise"}), text("ok"))
-	e.OnActivity(leaderActs.Awareness, mock.Anything, mock.Anything).Return("situation", nil)
-	spawns(e)
-	e.RegisterDelayedCallback(func() {
-		e.SignalWorkflow(SignalObservations, []Observation{{Kind: "event", Namespace: "d", Object: "Pod/a", Reason: "BackOff"}})
-	}, 0)
-
-	e.ExecuteWorkflow(ReflectionWorkflow, ReflectionInput{Quiet: time.Second, MaxWait: time.Minute, MinGap: time.Second, Model: fake, Escalate: true})
-
-	require.NoError(t, e.GetWorkflowError())
-	var r Report
-	require.NoError(t, e.GetWorkflowResult(&r))
-	require.Equal(t, "start-up noise", r.Text)
-	e.AssertNotCalled(t, "Spawn", mock.Anything, mock.Anything)
-}
-
 func TestWatchSuspendsBetweenChecksUntilResolved(t *testing.T) {
 	e := env(t,
 		call("report_verdict", map[string]any{"resolved": false, "summary": "still"}), text("a"),
@@ -232,22 +187,13 @@ func TestWatchStopsOnSignalWithoutASpot(t *testing.T) {
 	require.Contains(t, r.Text, "stopped")
 }
 
-func TestReasoningSkipsWhenThereIsNothing(t *testing.T) {
-	e := env(t)
-	e.OnActivity(leaderActs.Snapshot, mock.Anything).Return("", nil)
-
-	e.ExecuteWorkflow(ReasoningWorkflow, ReasoningInput{})
-
-	var r Report
-	require.NoError(t, e.GetWorkflowResult(&r))
-	require.True(t, r.Skipped)
-}
-
 type fakeTasks struct {
-	calls   []string
-	applied string
-	exists  bool
-	busy    int
+	calls    []string
+	applied  string
+	exists   bool
+	busy     int
+	finished []string
+	gone     []string
 }
 
 func (f *fakeTasks) State(context.Context, string) (axv1.TaskState, bool, error) {
@@ -261,9 +207,13 @@ func (f *fakeTasks) Resume(context.Context, string) error {
 	f.calls = append(f.calls, "resume")
 	return nil
 }
-func (f *fakeTasks) Suspend(context.Context, string) error     { return nil }
-func (f *fakeTasks) Delete(context.Context, string) error      { return nil }
-func (f *fakeTasks) Busy(context.Context, string) (int, error) { return f.busy, nil }
+func (f *fakeTasks) Suspend(context.Context, string) error { return nil }
+func (f *fakeTasks) Delete(_ context.Context, n string) error {
+	f.gone = append(f.gone, n)
+	return nil
+}
+func (f *fakeTasks) Busy(context.Context, string) (int, error)          { return f.busy, nil }
+func (f *fakeTasks) Finished(context.Context, string) ([]string, error) { return f.finished, nil }
 
 func spawner(t *testing.T, tasks Tasks) *LeaderActivities {
 	dir := t.TempDir()
@@ -343,16 +293,6 @@ func TestTheClusterHasTheLastWordOnResolved(t *testing.T) {
 	require.NoError(t, e.GetWorkflowResult(&r))
 	require.Contains(t, r.Text, "The cluster agrees: 1 of 1 ready")
 	e.AssertNumberOfCalls(t, "Check", 2)
-}
-
-func TestANoisyNamespaceDoesNotPushOutAQuietOne(t *testing.T) {
-	have := []Observation{{Namespace: "quiet", Object: "Pod/a"}}
-	for i := range 100 {
-		have = capObservations(have, []Observation{{Namespace: "noisy", Object: fmt.Sprintf("Pod/%d", i)}}, 10)
-	}
-	require.Len(t, have, 10)
-	require.Equal(t, "quiet", have[0].Namespace)
-	require.Equal(t, "Pod/99", have[9].Object)
 }
 
 func TestTheSameQuestionNamesTheSameJob(t *testing.T) {
@@ -599,18 +539,24 @@ func TestNoTracesNoSpend(t *testing.T) {
 	require.Error(t, err, "no endpoint, no spend")
 }
 
-func TestTheLeaderAnswersASimpleQuestionItself(t *testing.T) {
-	var asked string
-	l := &Leader{o: Options{Model: "m"}, activities: &LeaderActivities{}, decider: func(_ context.Context, model, _, known, message string) (Front, error) {
-		asked = known + "|" + message
-		return Front{Answer: "I run " + model + "."}, nil
+func TestTheTeamRoomIsAnsweredByTheChat(t *testing.T) {
+	var asked []Turn
+	l := &Leader{o: Options{MatrixOperator: "operator"}, chat: func(_ context.Context, conversation []Turn) (string, error) {
+		asked = conversation
+		return "two issues", nil
 	}}
+	room := turns([]matrix.Message{
+		{Sender: "@alwayson:x", Body: webPrefix + "hello"},
+		{Sender: "@alwayson:x", Body: "hi"},
+		{Sender: "@spot-rca:x", Body: "report"},
+		{Sender: "@operator:x", Body: "what is open"},
+	}, "operator")
 
-	said, err := l.hear(context.Background(), "c", "which model are you running")
+	said, err := l.hear(context.Background(), room)
 
 	require.NoError(t, err)
-	require.Equal(t, "I run m.", said)
-	require.Contains(t, asked, "You run model m.")
+	require.Equal(t, "two issues", said)
+	require.Equal(t, []Turn{{"user", "hello"}, {"model", "hi"}, {"user", "what is open"}}, asked)
 }
 
 func TestClaudeIdentityIsSignedAndExchangedOnce(t *testing.T) {
@@ -651,4 +597,42 @@ func TestClaudeIdentityIsSignedAndExchangedOnce(t *testing.T) {
 	got, err := a.access(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, "tok-2", got)
+}
+
+func TestALoopWithNothingNewStartsNoSpot(t *testing.T) {
+	for _, loop := range []any{ReflectionWorkflow, ReasoningWorkflow} {
+		e := env(t)
+		e.OnActivity(leaderActs.Material, mock.Anything, mock.Anything, mock.Anything).Return("", nil)
+
+		e.ExecuteWorkflow(loop, ReasoningInput{Every: 10 * time.Minute})
+
+		var r Report
+		require.NoError(t, e.GetWorkflowResult(&r))
+		require.True(t, r.Skipped)
+	}
+}
+
+func TestReflectionGivesASpotTheIssues(t *testing.T) {
+	e := env(t, text("one pattern"))
+	e.OnActivity(leaderActs.Material, mock.Anything, KindReflection, mock.Anything).Return("Issues:\niss-1 demo-web", nil)
+	e.OnActivity(leaderActs.OpenRoom, mock.Anything, mock.Anything, mock.Anything).Return("", nil)
+	spawns(e)
+
+	e.ExecuteWorkflow(ReflectionWorkflow, ReasoningInput{Model: fake, Every: 10 * time.Minute})
+
+	var r Report
+	require.NoError(t, e.GetWorkflowResult(&r))
+	require.Equal(t, "one pattern", r.Text)
+	e.AssertNumberOfCalls(t, "Remove", 1)
+}
+
+func TestFinishedSpotsStayUntilThereAreTooMany(t *testing.T) {
+	tasks := &fakeTasks{}
+	for i := range keepFinished + 2 {
+		tasks.finished = append(tasks.finished, fmt.Sprint("ao-x-", i))
+	}
+	a := &LeaderActivities{deps: LeaderDeps{Tasks: tasks}}
+
+	require.NoError(t, a.Remove(context.Background(), "ao-x-11"))
+	require.Equal(t, []string{"ao-x-0", "ao-x-1"}, tasks.gone)
 }

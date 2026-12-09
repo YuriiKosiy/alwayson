@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	axv1 "github.com/google/ax/pkg/apis/v1alpha1"
@@ -26,6 +27,8 @@ type Tasks interface {
 	Delete(ctx context.Context, name string) error
 	// Busy counts the tasks whose name starts with prefix and that hold a worker.
 	Busy(ctx context.Context, prefix string) (int, error)
+	// Finished names the suspended tasks starting with prefix, oldest first.
+	Finished(ctx context.Context, prefix string) ([]string, error)
 }
 
 // axTasks talks to ax-server's gRPC API. The server does not authenticate its
@@ -115,6 +118,33 @@ func (a axTasks) Busy(ctx context.Context, prefix string) (int, error) {
 			return n, nil
 		}
 	}
+}
+
+func (a axTasks) Finished(ctx context.Context, prefix string) ([]string, error) {
+	var found []*axv1.Task
+	page := ""
+	for {
+		res, err := a.c.ListTasks(ctx, &axv1.ListTasksRequest{Atespace: atespace, PageSize: 200, PageToken: page})
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range res.GetTasks() {
+			if t.GetStatus().GetState() == axv1.TaskState_TASK_STATE_SUSPENDED && strings.HasPrefix(t.GetMetadata().GetName(), prefix) {
+				found = append(found, t)
+			}
+		}
+		if page = res.GetNextPageToken(); page == "" {
+			break
+		}
+	}
+	slices.SortFunc(found, func(x, y *axv1.Task) int {
+		return x.GetMetadata().GetCreateTime().AsTime().Compare(y.GetMetadata().GetCreateTime().AsTime())
+	})
+	names := make([]string, 0, len(found))
+	for _, t := range found {
+		names = append(names, t.GetMetadata().GetName())
+	}
+	return names, nil
 }
 
 // badTemplate is a manifest that no retry will make valid.

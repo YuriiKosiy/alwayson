@@ -12,18 +12,22 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
 
+	"github.com/triageagent-dev/alwayson/internal/usage"
 	"github.com/triageagent-dev/alwayson/internal/version"
 )
 
@@ -106,11 +110,50 @@ func (t *traces) start(ctx context.Context, service, tenant, agent string) (func
 		)),
 	)
 	otel.SetTracerProvider(provider)
+	exporting.Store(true)
 	return func() {
 		stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = provider.Shutdown(stop)
 	}, nil
+}
+
+// exporting is set once this process sends its spans to ego.
+var exporting atomic.Bool
+
+// Spend applies "no traces, no spend" to the model calls this process makes
+// outside Temporal: the gate refuses them while they could not be accounted for,
+// and observe sends each one to ego.
+func Spend(ctx context.Context, o Options) (gate func() error, observe func(usage.Event)) {
+	t, err := newTraces(o)
+	gate = func() error {
+		if err != nil {
+			return err
+		}
+		if !exporting.Load() {
+			return errors.New("traces to ego have not started")
+		}
+		return t.up(ctx)
+	}
+	observe = func(e usage.Event) {
+		at := e.At
+		if at.IsZero() {
+			at = time.Now()
+		}
+		_, span := otel.Tracer("alwayson/model").Start(ctx, "generate_content "+e.Model, trace.WithTimestamp(at.Add(-e.Latency)))
+		span.SetAttributes(
+			attribute.String("gen_ai.operation.name", "generate_content"),
+			attribute.String("gen_ai.request.model", e.Model),
+			attribute.String("gen_ai.agent.name", "leader_"+e.Component),
+			attribute.Int64("gen_ai.usage.input_tokens", e.Input),
+			attribute.Int64("gen_ai.usage.output_tokens", e.Output+e.Thinking),
+		)
+		if e.Err {
+			span.SetStatus(codes.Error, "model call failed")
+		}
+		span.End(trace.WithTimestamp(at))
+	}
+	return gate, observe
 }
 
 // noTraces is the error of a call that was not made.

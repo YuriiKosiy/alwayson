@@ -132,6 +132,11 @@ func (e Event) counts() Counts {
 
 // Config configures a Tracker.
 type Config struct {
+	// Gate, when set, is asked before every call; its error refuses the call.
+	Gate func() error
+	// Observe, when set, is told of every recorded call.
+	Observe func(Event)
+
 	Defaults       Limit
 	PerModel       map[string]Limit
 	Prices         map[string]Price
@@ -233,10 +238,24 @@ func (t *Tracker) price(model string) Price {
 	return ResolvePrice(model, t.prices)
 }
 
+// gate asks Config.Gate, outside the lock: it may reach over the network.
+func (t *Tracker) gate() error {
+	if t.cfg.Gate == nil {
+		return nil
+	}
+	if err := t.cfg.Gate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrUsageCapped, err)
+	}
+	return nil
+}
+
 // Allow returns ErrUsageCapped if calling model for component would exceed a cap.
 func (t *Tracker) Allow(model, component string) error {
 	if t == nil {
 		return nil
+	}
+	if err := t.gate(); err != nil {
+		return err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -248,6 +267,9 @@ func (t *Tracker) Allow(model, component string) error {
 func (t *Tracker) AllowVoice(model string, already time.Duration) error {
 	if t == nil {
 		return nil
+	}
+	if err := t.gate(); err != nil {
+		return err
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -351,6 +373,9 @@ func (t *Tracker) recordCapLocked(now time.Time, err *CapError) {
 func (t *Tracker) Record(e Event) {
 	if t == nil {
 		return
+	}
+	if t.cfg.Observe != nil {
+		t.cfg.Observe(e)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
