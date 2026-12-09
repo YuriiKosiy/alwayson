@@ -32,9 +32,6 @@ const (
 	maxWakes  = 5
 )
 
-// leaderAgent is the name the leader's decisions go by, in ego too.
-const leaderAgent = "leader_decision"
-
 // Activity references (the workflows only need the method names).
 var leaderActs *LeaderActivities
 

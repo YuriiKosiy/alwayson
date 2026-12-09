@@ -93,21 +93,26 @@ func (t *traces) up(ctx context.Context) error {
 
 // start exports this process's spans, ADK's among them, to ego. Spans made
 // inside workflows are not sent again when a workflow replays.
-func (t *traces) start(ctx context.Context, service, tenant, agent string) (func(), error) {
+func (t *traces) start(ctx context.Context, service, tenant, agent string, extra ...attribute.KeyValue) (func(), error) {
 	exporter, err := otlptracehttp.New(ctx, otlptracehttp.WithEndpointURL(t.endpoint), otlptracehttp.WithHeaders(t.headers))
 	if err != nil {
 		return nil, err
 	}
+	attrs := []attribute.KeyValue{
+		attribute.String("service.name", service),
+		attribute.String("service.version", version.Version),
+		attribute.String("ego.tenant", tenant),
+	}
+	attrs = append(attrs, extra...)
+	// A spot is one agent: model calls that name none are its own. The leader
+	// has several and names each call; ego would let this name override theirs.
+	if agent != "" {
+		attrs = append(attrs, attribute.String("gen_ai.agent.name", agent))
+	}
 	provider := googleadk.NewReplaySafeTracerProvider(
 		// A spot is removed as soon as it has answered: send quickly.
 		sdktrace.WithBatcher(exporter, sdktrace.WithBatchTimeout(500*time.Millisecond)),
-		sdktrace.WithResource(resource.NewSchemaless(
-			attribute.String("service.name", service),
-			attribute.String("service.version", version.Version),
-			attribute.String("ego.tenant", tenant),
-			// A process is one agent: model calls that name none are its own.
-			attribute.String("gen_ai.agent.name", agent),
-		)),
+		sdktrace.WithResource(resource.NewSchemaless(attrs...)),
 	)
 	otel.SetTracerProvider(provider)
 	exporting.Store(true)

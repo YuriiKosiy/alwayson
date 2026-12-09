@@ -253,7 +253,7 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 			case <-time.After(20 * time.Second):
 			}
 		}
-		flush, err := t.start(ctx, "alwayson-leader", o.Tenant, leaderAgent)
+		flush, err := t.start(ctx, "alwayson-leader", o.Tenant, "")
 		if err != nil {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("no traces, no spend: the loops are off")
 			return

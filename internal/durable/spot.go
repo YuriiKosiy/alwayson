@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/googleadk"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
@@ -167,11 +168,9 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 
 	var findings []string
 	progress, err := functiontool.New(functiontool.Config{Name: "report_progress", Description: "Tell your leader a milestone."},
-		func(toolCtx agent.Context, a progressArgs) (map[string]any, error) {
-			// The room gets the first guess only; every note is in the job's status.
-			if wctx, ok := googleadk.WorkflowContext(toolCtx); ok && a.Hypothesis && st.Hypothesis == "" {
-				say(wctx, "First guess: "+a.Note, false)
-			}
+		func(_ agent.Context, a progressArgs) (map[string]any, error) {
+			// Steps are in the job's status and history, not in the room: the
+			// room gets the result.
 			st.Steps = append(st.Steps, Step{Do: a.Note})
 			findings = append(findings, a.Note)
 			if a.Hypothesis {
@@ -310,7 +309,9 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	if err != nil {
 		return fmt.Errorf("no traces, no spend: %w", err)
 	}
-	flush, err := t.start(ctx, "alwayson-spot-"+roleOf(o.AgentQueue), o.Tenant, "spot_"+roleOf(o.AgentQueue))
+	flush, err := t.start(ctx, "alwayson-spot-"+roleOf(o.AgentQueue), o.Tenant, "spot_"+roleOf(o.AgentQueue),
+		// A spot is one job: its spans are one session in ego.
+		attribute.String("ego.session_name", o.AgentQueue))
 	if err != nil {
 		return err
 	}

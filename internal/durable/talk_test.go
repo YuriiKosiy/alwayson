@@ -151,8 +151,7 @@ func TestLeaderAndSpotTalkInTheRoom(t *testing.T) {
 	require.Equal(t, []string{
 		"alwayson: Task: web is down [default-test-workflow-id]",
 		"operator: look at the registry",
-		"spot-rca: First guess: guess 1",
 		"spot-rca: root cause found; you said: look at the registry",
-	}, room, "four lines: the task, the person, one guess, the answer")
+	}, room, "three lines: the task, the person, the answer; no steps")
 	require.NotContains(t, strings.Join(hs.in("!alwayson"), "\n"), "spot-", "spots stay out of the team room")
 }
