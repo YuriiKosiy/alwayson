@@ -24,6 +24,10 @@ func (c *Client) SearchMemory(ctx context.Context, query, attr string, limit int
 	args := c.searchArgsOn(c.memoryMapName(), query, "Memory", attr, limit)
 	body, err := c.call(ctx, "search_graph", args)
 	if err != nil {
+		// A memory nothing was saved to yet has no map: that is no notes.
+		if strings.Contains(err.Error(), "no maps registered") {
+			return nil, nil
+		}
 		return nil, err
 	}
 	notes := notesFromHits(parseHits(body))

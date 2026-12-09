@@ -2,6 +2,7 @@ package xray
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -78,5 +79,13 @@ func TestSearchMemoryAndGetMemoryNote(t *testing.T) {
 	}
 	if len(rec.callsNamed("forget")) != 0 || len(rec.callsNamed("remember")) != 0 {
 		t.Fatal("read paths must not write")
+	}
+}
+
+func TestSearchMemoryBeforeTheFirstSaveIsEmpty(t *testing.T) {
+	c := New(fakeCaller{tools: map[string]any{"search_graph": errors.New("tool error: no maps registered")}}, "xray", zerolog.Nop())
+	notes, err := c.SearchMemory(context.Background(), "", "type=prompt", 10)
+	if err != nil || len(notes) != 0 {
+		t.Fatalf("SearchMemory = %+v, %v", notes, err)
 	}
 }
