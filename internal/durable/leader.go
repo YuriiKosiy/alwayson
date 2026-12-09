@@ -300,6 +300,7 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		w.RegisterWorkflow(RCAWorkflow)
 		w.RegisterWorkflow(ReflectionWorkflow)
 		w.RegisterWorkflow(ReasoningWorkflow)
+		w.RegisterWorkflow(LoopWorkflow)
 		w.RegisterWorkflow(WatchWorkflow)
 		w.RegisterActivity(activities)
 		if err := w.Start(); err != nil {
@@ -308,8 +309,8 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		}
 		defer w.Stop()
 		l.client.Store(&clientHolder{c})
-		if err := l.ensureSchedule(ctx, c); err != nil {
-			o.Log.Warn().Err(err).Str("component", "durable").Msg("reasoning schedule not set")
+		if err := l.ensureLoops(ctx, c); err != nil {
+			o.Log.Warn().Err(err).Str("component", "durable").Msg("loops not started")
 		}
 		o.Log.Info().Str("component", "durable").Str("temporal", o.Address).Dur("reasoningInterval", o.ReasoningInterval).Msg("leader started")
 		if messenger != nil {
@@ -320,36 +321,20 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 	return l
 }
 
-// ensureSchedules sets the two loops. An interval of 0 turns a loop off.
-func (l *Leader) ensureSchedule(ctx context.Context, c client.Client) error {
-	for _, loop := range []struct {
-		id    string
-		every time.Duration
-		run   any
-	}{
-		{ReflectionSchedule, l.o.SpotReflectionInterval, ReflectionWorkflow},
-		{ReasoningSchedule, l.o.ReasoningInterval, ReasoningWorkflow},
-	} {
-		sc := c.ScheduleClient()
-		err := sc.GetHandle(ctx, loop.id).Delete(ctx)
-		var notFound *serviceerror.NotFound
-		if err != nil && !errors.As(err, &notFound) {
-			return err
-		}
-		if loop.every <= 0 {
+// ensureLoops starts the two loops, or tells running ones their settings.
+func (l *Leader) ensureLoops(ctx context.Context, c client.Client) error {
+	for kind, every := range map[string]time.Duration{KindReflection: l.o.SpotReflectionInterval, KindReasoning: l.o.ReasoningInterval} {
+		id := "alwayson-" + kind + "-loop"
+		in := LoopInput{Kind: kind, Every: every, Model: l.o.Model, MaxSteps: l.o.MaxSteps}
+		if every <= 0 {
+			var notFound *serviceerror.NotFound
+			if err := c.SignalWorkflow(ctx, id, "", SignalLoop, in); err != nil && !errors.As(err, &notFound) {
+				return err
+			}
 			continue
 		}
-		if _, err := sc.Create(ctx, client.ScheduleOptions{
-			ID:      loop.id,
-			Spec:    client.ScheduleSpec{Intervals: []client.ScheduleIntervalSpec{{Every: loop.every}}},
-			Overlap: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
-			Action: &client.ScheduleWorkflowAction{
-				ID:        loop.id,
-				Workflow:  loop.run,
-				Args:      []any{ReasoningInput{Model: l.o.Model, MaxSteps: l.o.MaxSteps, Every: loop.every}},
-				TaskQueue: LeaderQueue,
-			},
-		}); err != nil {
+		if _, err := c.SignalWithStartWorkflow(ctx, id, SignalLoop, in,
+			client.StartWorkflowOptions{ID: id, TaskQueue: LeaderQueue}, LoopWorkflow, in); err != nil {
 			return err
 		}
 	}
@@ -440,13 +425,22 @@ func (l *Leader) ControlWatch(ctx context.Context, id string, m WatchControl) er
 	return c.SignalWorkflow(ctx, id, "", SignalWatch, m)
 }
 
-// Reason runs the routine pass now.
+// Reason runs a reasoning pass now.
 func (l *Leader) Reason(ctx context.Context) error {
 	c, err := l.conn()
 	if err != nil {
 		return err
 	}
-	return c.ScheduleClient().GetHandle(ctx, ReasoningSchedule).Trigger(ctx, client.ScheduleTriggerOptions{})
+	material, err := l.activities.Material(ctx, KindReasoning, 24*time.Hour)
+	if err != nil {
+		return err
+	}
+	if material == "" {
+		return errors.New("no issue changed in the last day: nothing to reason about")
+	}
+	_, err = c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: KindReasoning + "-now", TaskQueue: LeaderQueue},
+		ReasoningWorkflow, ReasoningInput{Model: l.o.Model, MaxSteps: l.o.MaxSteps, Material: material})
+	return err
 }
 
 // rcaID names an investigation after what it is about. With an object it is the

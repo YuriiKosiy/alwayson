@@ -25,14 +25,13 @@ import (
 
 // Names shared by the leader, the spots and the clients.
 const (
-	LeaderQueue        = "alwayson-leader"
-	ReasoningSchedule  = "alwayson-reasoning"
-	ReflectionSchedule = "alwayson-reflection"
-	SpotWorkflowName   = "SpotWorkflow"
-	SignalProgress     = "progress"
-	SignalWatch        = "watch"
-	QueryStatus        = "status"
-	UpdateHypothesis   = "first_hypothesis"
+	LeaderQueue      = "alwayson-leader"
+	SignalLoop       = "loop"
+	SpotWorkflowName = "SpotWorkflow"
+	SignalProgress   = "progress"
+	SignalWatch      = "watch"
+	QueryStatus      = "status"
+	UpdateHypothesis = "first_hypothesis"
 )
 
 // Kinds of work.
@@ -126,9 +125,17 @@ type WatchControl struct {
 	Every time.Duration
 }
 
-// ReasoningInput configures one scheduled pass, of reflection or reasoning.
+// LoopInput sets a loop: how often it looks, and what its passes run with.
+type LoopInput struct {
+	Kind     string
+	Every    time.Duration // 0 ends the loop
+	Model    string
+	MaxSteps int
+}
+
+// ReasoningInput is one pass, of reflection or reasoning.
 type ReasoningInput struct {
-	Every    time.Duration // how often the loop runs: what changed in that time is new
+	Material string // what changed
 	Model    string
 	MaxSteps int
 }

@@ -166,11 +166,11 @@ func TestRecordHistories(t *testing.T) {
 	require.NoError(t, asked.Get(ctx, nil))
 	save("rca-with-message", "rec-asked")
 
-	refl := run("rec-reflection", ReflectionWorkflow, ReasoningInput{Model: fake, Every: 10 * time.Minute})
+	refl := run("rec-reflection", ReflectionWorkflow, ReasoningInput{Model: fake, Material: "made-up issue"})
 	require.NoError(t, refl.Get(ctx, nil))
 	save("reflection", "rec-reflection")
 
-	reason := run("rec-reasoning", ReasoningWorkflow, ReasoningInput{Model: fake, Every: 30 * time.Minute})
+	reason := run("rec-reasoning", ReasoningWorkflow, ReasoningInput{Model: fake, Material: "made-up issue"})
 	require.NoError(t, reason.Get(ctx, nil))
 	save("reasoning", "rec-reasoning")
 }

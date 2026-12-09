@@ -599,26 +599,39 @@ func TestClaudeIdentityIsSignedAndExchangedOnce(t *testing.T) {
 	require.Equal(t, "tok-2", got)
 }
 
-func TestALoopWithNothingNewStartsNoSpot(t *testing.T) {
-	for _, loop := range []any{ReflectionWorkflow, ReasoningWorkflow} {
-		e := env(t)
-		e.OnActivity(leaderActs.Material, mock.Anything, mock.Anything, mock.Anything).Return("", nil)
+func TestALoopStartsAPassOnlyWhenSomethingChanged(t *testing.T) {
+	e := env(t)
+	looks := 0
+	e.OnActivity(leaderActs.Material, mock.Anything, KindReflection, mock.Anything).Return(
+		func(context.Context, string, time.Duration) (string, error) {
+			looks++
+			if looks == 2 {
+				return "Issues:\niss-1 demo-web", nil
+			}
+			return "", nil
+		})
+	passes := []string{}
+	e.OnWorkflow(ReflectionWorkflow, mock.Anything, mock.Anything).Return(
+		func(_ workflow.Context, in ReasoningInput) (Report, error) {
+			passes = append(passes, in.Material)
+			return Report{}, nil
+		})
+	e.RegisterWorkflow(LoopWorkflow)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalLoop, LoopInput{Kind: KindReflection}) }, 35*time.Minute)
 
-		e.ExecuteWorkflow(loop, ReasoningInput{Every: 10 * time.Minute})
+	e.ExecuteWorkflow(LoopWorkflow, LoopInput{Kind: KindReflection, Every: 10 * time.Minute, Model: fake})
 
-		var r Report
-		require.NoError(t, e.GetWorkflowResult(&r))
-		require.True(t, r.Skipped)
-	}
+	require.NoError(t, e.GetWorkflowError())
+	require.Equal(t, 3, looks)
+	require.Equal(t, []string{"Issues:\niss-1 demo-web"}, passes)
 }
 
 func TestReflectionGivesASpotTheIssues(t *testing.T) {
 	e := env(t, text("one pattern"))
-	e.OnActivity(leaderActs.Material, mock.Anything, KindReflection, mock.Anything).Return("Issues:\niss-1 demo-web", nil)
 	e.OnActivity(leaderActs.OpenRoom, mock.Anything, mock.Anything, mock.Anything).Return("", nil)
 	spawns(e)
 
-	e.ExecuteWorkflow(ReflectionWorkflow, ReasoningInput{Model: fake, Every: 10 * time.Minute})
+	e.ExecuteWorkflow(ReflectionWorkflow, ReasoningInput{Model: fake, Material: "Issues:\niss-1 demo-web"})
 
 	var r Report
 	require.NoError(t, e.GetWorkflowResult(&r))

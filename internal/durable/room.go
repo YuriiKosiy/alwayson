@@ -146,6 +146,11 @@ func (l *Leader) listen(ctx context.Context, c client.Client, m *matrix.Client) 
 			if err == nil {
 				_, err = m.EnsureRoom(ctx, leaderUser, teamRoom, "alwayson team", "The same chat as the web UI.", l.o.MatrixOperator)
 			}
+			for alias, name := range map[string]string{reflectionRoom: "Reflection spot", reasoningRoom: "Reasoning spot", rcaRoom: "Investigation spot"} {
+				if err == nil {
+					_, err = m.EnsureRoom(ctx, leaderUser, alias, name, name, l.o.MatrixOperator)
+				}
+			}
 			if err == nil {
 				since, err = m.LoadSince(ctx, leaderUser)
 			}

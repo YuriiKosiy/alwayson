@@ -547,23 +547,16 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 	return pass(ctx, KindReasoning, reasoningRoom, "Reasoning spot", in)
 }
 
-// pass gives a spot the material of one loop. Nothing new, no spot. The spot
-// saves what it finds in memory itself and answers briefly in its room.
+// pass gives a spot the material of one loop. The spot saves what it finds in
+// memory itself and answers briefly in its room.
 func pass(ctx workflow.Context, kind, alias, name string, in ReasoningInput) (Report, error) {
-	var material string
-	if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Material, kind, in.Every).Get(ctx, &material); err != nil {
-		return Report{}, err
-	}
-	if material == "" {
-		return Report{Kind: kind, Skipped: true, Text: "nothing new"}, nil
-	}
 	a, err := startSpot(ctx, kind)
 	if err != nil {
 		return Report{}, err
 	}
 	defer a.stop(ctx)
 	a.room = openRoom(ctx, alias, name)
-	res, err := a.run(ctx, SpotInput{Kind: kind, Model: in.Model, MaxCalls: in.MaxSteps, Goal: material}, nil)
+	res, err := a.run(ctx, SpotInput{Kind: kind, Model: in.Model, MaxCalls: in.MaxSteps, Goal: in.Material}, nil)
 	if err != nil {
 		return Report{}, err
 	}
@@ -571,6 +564,61 @@ func pass(ctx workflow.Context, kind, alias, name string, in ReasoningInput) (Re
 		post(ctx, a.room, spotUser(a.name), res.Text)
 	}
 	return Report{Kind: kind, Agent: a.name, Text: res.Text, Steps: a.steps}, nil
+}
+
+// loopTurns is how many intervals a loop lives through before it starts its
+// history again.
+const loopTurns = 500
+
+// LoopWorkflow is one periodic loop: it waits, looks at what changed and starts
+// a pass only when something did. Temporal so shows two loops, and a job for
+// every piece of work, not one for every empty turn.
+func LoopWorkflow(ctx workflow.Context, in LoopInput) error {
+	settings := workflow.GetSignalChannel(ctx, SignalLoop)
+	for range loopTurns {
+		for settings.ReceiveAsync(&in) {
+		}
+		if in.Every <= 0 {
+			return nil
+		}
+		due := false
+		tctx, cancel := workflow.WithCancel(ctx)
+		sel := workflow.NewSelector(ctx)
+		sel.AddReceive(settings, func(c workflow.ReceiveChannel, _ bool) { c.Receive(ctx, &in) })
+		sel.AddFuture(workflow.NewTimer(tctx, in.Every), func(workflow.Future) { due = true })
+		sel.Select(ctx)
+		cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !due {
+			continue
+		}
+		var material string
+		if err := workflow.ExecuteActivity(leaderCtx(ctx), leaderActs.Material, in.Kind, in.Every).Get(ctx, &material); err != nil {
+			workflow.GetLogger(ctx).Warn("loop could not look", "loop", in.Kind, "error", err)
+			continue
+		}
+		if material == "" {
+			continue
+		}
+		run := ReflectionWorkflow
+		if in.Kind == KindReasoning {
+			run = ReasoningWorkflow
+		}
+		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+			WorkflowID:               fmt.Sprintf("%s-%s", in.Kind, workflow.Now(ctx).UTC().Format("0102-150405")),
+			TaskQueue:                LeaderQueue,
+			WorkflowExecutionTimeout: time.Hour,
+		})
+		args := ReasoningInput{Model: in.Model, MaxSteps: in.MaxSteps, Material: material}
+		if err := workflow.ExecuteChildWorkflow(cctx, run, args).Get(ctx, nil); err != nil {
+			workflow.GetLogger(ctx).Warn("pass failed", "loop", in.Kind, "error", err)
+		}
+	}
+	for settings.ReceiveAsync(&in) {
+	}
+	return workflow.NewContinueAsNewError(ctx, LoopWorkflow, in)
 }
 
 // quiet is whether this run keeps the rooms to what matters.
