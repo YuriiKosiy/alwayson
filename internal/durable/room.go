@@ -44,7 +44,7 @@ func newMatrix(o Options) (*matrix.Client, error) {
 			return nil, fmt.Errorf("--matrix-token-file: %w", err)
 		}
 	}
-	return &matrix.Client{Base: o.MatrixURL, ServerName: o.MatrixServerName, Token: strings.TrimSpace(string(token))}, nil
+	return &matrix.Client{Base: o.MatrixURL, ServerName: o.MatrixServerName, Token: strings.TrimSpace(string(token)), TokenHeader: o.MatrixTokenHeader}, nil
 }
 
 // NewSpotMatrix is the Matrix client of a spot, from the same flags.

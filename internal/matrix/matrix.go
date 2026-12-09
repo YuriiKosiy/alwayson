@@ -26,7 +26,10 @@ type Client struct {
 	Base       string // http://host:port
 	ServerName string
 	Token      string // the application service's as_token
-	HTTP       *http.Client
+	// TokenHeader, when set, carries the token instead of Authorization: a
+	// gateway on the way turns it into one.
+	TokenHeader string
+	HTTP        *http.Client
 
 	syncToken string // the sender's own session, for /sync
 }
@@ -107,7 +110,11 @@ func (c *Client) call(ctx context.Context, token, method, path, asUser string, b
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if c.TokenHeader != "" {
+		req.Header.Set(c.TokenHeader, token)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -38,10 +38,11 @@ type Options struct {
 	WatchEvery        time.Duration
 	WatchFor          time.Duration
 
-	MatrixURL        string
-	MatrixServerName string
-	MatrixTokenFile  string
-	MatrixOperator   string
+	MatrixURL         string
+	MatrixServerName  string
+	MatrixTokenFile   string
+	MatrixTokenHeader string
+	MatrixOperator    string
 
 	AXServer string
 	MaxSpots int
@@ -68,6 +69,7 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.MatrixURL, "matrix-url", "", "Matrix server the leader is the application service of; set it to have a room per job")
 	fs.StringVar(&o.MatrixServerName, "matrix-server-name", "", "the Matrix server name in user and room ids")
 	fs.StringVar(&o.MatrixTokenFile, "matrix-token-file", "", "file with the application service's as_token")
+	fs.StringVar(&o.MatrixTokenHeader, "matrix-token-header", "", "header that carries the token instead of Authorization (a spot: a gateway turns it into one)")
 	fs.StringVar(&o.MatrixOperator, "matrix-operator", "operator", "user who is invited to every room and may write to jobs")
 	fs.StringVar(&o.AXServer, "ax-server", os.Getenv("AX_SERVER"), "ax-server's address, where the leader makes spots")
 	fs.IntVar(&o.MaxSpots, "max-spots", 4, "spots working at once; more jobs wait; 0 is no limit")

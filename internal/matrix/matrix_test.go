@@ -101,3 +101,15 @@ func TestWhichFailuresAreWorthAnotherTry(t *testing.T) {
 	require.False(t, Permanent(&apiError{Status: 502}))
 	require.Equal(t, 2*time.Second, RetryAfter(&apiError{Status: 429, RetryAfterMS: 2000}))
 }
+
+func TestASpotSendsItsTokenInItsOwnHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "tok", r.Header.Get("x-matrix-token"))
+		require.Empty(t, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, ServerName: "s", Token: "tok", TokenHeader: "x-matrix-token"}
+
+	require.NoError(t, c.JoinOpen(context.Background(), "!r:s", "spot-a"))
+}
