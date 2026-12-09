@@ -2,9 +2,18 @@ package durable
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"iter"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -585,4 +594,44 @@ func TestTheLeaderAnswersASimpleQuestionItself(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "I run m.", said)
 	require.Contains(t, asked, "You run model m.")
+}
+
+func TestClaudeIdentityIsSignedAndExchangedOnce(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	file := filepath.Join(t.TempDir(), "key.pem")
+	require.NoError(t, os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600))
+	exchanges, life := 0, 600
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		parts := strings.Split(body["assertion"], ".")
+		require.Len(t, parts, 3)
+		sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+		require.NoError(t, err)
+		digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+		require.True(t, ecdsa.Verify(&key.PublicKey, digest[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])))
+		claims, err := base64.RawURLEncoding.DecodeString(parts[1])
+		require.NoError(t, err)
+		require.Contains(t, string(claims), `"sub":"alwayson:leader"`)
+		require.Equal(t, "fdrl_x", body["federation_rule_id"])
+		exchanges++
+		fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":%d}`, exchanges, life)
+	}))
+	defer srv.Close()
+	a, err := newClaudeAuth(Options{AnthropicKeyFile: file, AnthropicIssuer: "https://i", AnthropicRule: "fdrl_x", AnthropicOrg: "o"})
+	require.NoError(t, err)
+	a.tokenURL = srv.URL
+
+	for range 3 {
+		got, err := a.access(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, "tok-1", got)
+	}
+	a.expires = time.Now().Add(time.Minute) // close to its end
+	got, err := a.access(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "tok-2", got)
 }

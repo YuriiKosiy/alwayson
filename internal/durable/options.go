@@ -49,6 +49,15 @@ type Options struct {
 	OTLPTokenHeader string
 	Tenant          string // set by the caller: the workspace
 
+	AgentModel         string
+	AnthropicKeyFile   string
+	AnthropicIssuer    string
+	AnthropicRule      string
+	AnthropicOrg       string
+	AnthropicAccount   string
+	AnthropicWorkspace string
+	AnthropicSecret    string // namespace/name the egress gateway reads
+
 	AXServer string
 	MaxSpots int
 
@@ -79,6 +88,14 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.OTLPEndpoint, "otlp-endpoint", "", "ego's OTLP/HTTP base URL; without it no model is called")
 	fs.StringVar(&o.OTLPTokenFile, "otlp-token-file", "", "file with ego's OTLP token")
 	fs.StringVar(&o.OTLPTokenHeader, "otlp-token-header", "", "header that carries the token instead of Authorization (a spot: a gateway turns it into one)")
+	fs.StringVar(&o.AgentModel, "agent-model", "", "model of the leader and spots (default: --reflection-model)")
+	fs.StringVar(&o.AnthropicKeyFile, "anthropic-identity-key", "", "leader: P-256 private key (PEM) it signs identity tokens with, for Claude without an API key")
+	fs.StringVar(&o.AnthropicIssuer, "anthropic-issuer", "", "issuer registered at Anthropic with that key's public half")
+	fs.StringVar(&o.AnthropicRule, "anthropic-federation-rule", "", "Anthropic federation rule id")
+	fs.StringVar(&o.AnthropicOrg, "anthropic-organization", "", "Anthropic organization id")
+	fs.StringVar(&o.AnthropicAccount, "anthropic-service-account", "", "Anthropic service account id")
+	fs.StringVar(&o.AnthropicWorkspace, "anthropic-workspace", "", "Anthropic workspace id")
+	fs.StringVar(&o.AnthropicSecret, "anthropic-egress-secret", "", "namespace/name of the Secret the leader keeps the access token in, for the spots' egress")
 	fs.StringVar(&o.AXServer, "ax-server", os.Getenv("AX_SERVER"), "ax-server's address, where the leader makes spots")
 	fs.IntVar(&o.MaxSpots, "max-spots", 4, "spots working at once; more jobs wait; 0 is no limit")
 	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model calls one spot task may make")

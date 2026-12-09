@@ -125,6 +125,9 @@ func run() error {
 
 	durableOpts.Log = log
 	durableOpts.Model = cfg.ReflectionModel
+	if durableOpts.AgentModel != "" {
+		durableOpts.Model = durableOpts.AgentModel
+	}
 	durableOpts.Tenant = cfg.Workspace
 	if durableOpts.AgentQueue != "" {
 		// A spot: an ADK agent on its own task queue, with its own MCP clients.
@@ -306,6 +309,13 @@ func run() error {
 			log.Warn().Err(err).Msg("watches cannot check the cluster")
 		} else {
 			deps.Check = check
+		}
+		if durableOpts.AnthropicSecret != "" {
+			keep, err := tokenKeeper(restCfg, durableOpts.AnthropicSecret)
+			if err != nil {
+				return fmt.Errorf("--anthropic-egress-secret: %w", err)
+			}
+			deps.KeepToken = keep
 		}
 		leader = durable.StartLeader(ctx, durableOpts, deps)
 		observeIssues(store, leader)

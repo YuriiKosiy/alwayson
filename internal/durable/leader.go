@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/adk/v2/model"
 )
 
 const reflectionID = "alwayson-reflection"
@@ -33,7 +34,9 @@ type LeaderDeps struct {
 	Recall   func(ctx context.Context, query string) ([]string, error) // x-ray memory
 	Tasks    Tasks                                                     // nil: ax-server at --ax-server
 	Decide   Decider                                                   // nil: the model
-	Check    ObjectChecker                                             // nil: a watch has only the spot's word
+	// KeepToken stores the access token where the spots' egress reads it.
+	KeepToken func(ctx context.Context, token string) error
+	Check     ObjectChecker // nil: a watch has only the spot's word
 }
 
 // LeaderActivities run in the always-on process: spot lifecycle, memory and
@@ -269,8 +272,27 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 			return
 		}
 		defer c.Close()
-		// The leader's own ADK agent; the model is built from GEMINI_API_KEY.
-		plugin, err := googleadk.NewPlugin(googleadk.Config{})
+		// The leader's own ADK agent.
+		config := googleadk.Config{}
+		if isClaude(o.Model) {
+			auth, err := newClaudeAuth(o)
+			if err != nil {
+				o.Log.Error().Err(err).Str("component", "durable").Msg("no Claude credential: the loops are off")
+				return
+			}
+			config.Models = map[string]googleadk.ModelFactory{o.Model: func(ctx context.Context, name string) (model.LLM, error) {
+				return claudeModel(ctx, name, auth)
+			}}
+			if deps.Decide == nil {
+				l.decider = modelDecider(func(ctx context.Context, name string) (model.LLM, error) { return claudeModel(ctx, name, auth) })
+			}
+			if deps.KeepToken != nil {
+				go auth.publish(ctx, deps.KeepToken, func(err error) {
+					o.Log.Warn().Err(err).Str("component", "durable").Msg("access token for the spots not renewed")
+				})
+			}
+		}
+		plugin, err := googleadk.NewPlugin(config)
 		if err != nil {
 			o.Log.Error().Err(err).Str("component", "durable").Msg("leader agent not set up")
 			return

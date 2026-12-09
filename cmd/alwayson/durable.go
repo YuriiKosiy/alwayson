@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"sort"
 	"strings"
 
@@ -86,4 +91,26 @@ func recallNotes(xr *xray.Client) func(context.Context, string) ([]string, error
 		}
 		return out, nil
 	}
+}
+
+// tokenKeeper writes the model access token into the Secret the spots' egress
+// gateway reads (namespace/name, key ACCESS_TOKEN). The Secret exists already:
+// the leader may only change it.
+func tokenKeeper(cfg *rest.Config, ref string) (func(context.Context, string) error, error) {
+	namespace, name, ok := strings.Cut(ref, "/")
+	if !ok {
+		return nil, fmt.Errorf("want namespace/name, got %q", ref)
+	}
+	clients, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, token string) error {
+		patch, err := json.Marshal(map[string]any{"stringData": map[string]string{"ACCESS_TOKEN": token}})
+		if err != nil {
+			return err
+		}
+		_, err = clients.CoreV1().Secrets(namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
+		return err
+	}, nil
 }

@@ -295,7 +295,13 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	}
 	// The model is built from GEMINI_API_KEY; in a spot that is a placeholder
 	// the egress gateway replaces.
-	plugin, err := googleadk.NewPlugin(googleadk.Config{MCPToolsets: factories})
+	config := googleadk.Config{MCPToolsets: factories}
+	if isClaude(o.Model) {
+		config.Models = map[string]googleadk.ModelFactory{o.Model: func(ctx context.Context, name string) (model.LLM, error) {
+			return claudeModel(ctx, name, nil)
+		}}
+	}
+	plugin, err := googleadk.NewPlugin(config)
 	if err != nil {
 		return err
 	}

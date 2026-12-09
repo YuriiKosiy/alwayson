@@ -66,8 +66,9 @@ func (a adkAgent) run(ctx workflow.Context) (string, error) {
 				MaximumAttempts:    4, // every model attempt costs money
 			},
 		})),
-		Tools:    a.tools,
-		Toolsets: a.toolsets,
+		GenerateContentConfig: generateConfig(a.model),
+		Tools:                 a.tools,
+		Toolsets:              a.toolsets,
 		BeforeToolCallbacks: []llmagent.BeforeToolCallback{func(_ agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
 			if a.guard != nil {
 				if err := a.guard(t.Name(), args); err != nil {
@@ -138,4 +139,15 @@ func (a adkAgent) run(ctx workflow.Context) (string, error) {
 		}
 	}
 	return answer, nil
+}
+
+// generateConfig turns Claude's thinking off: messages are added to a request
+// without being kept in the history, which Claude refuses to see around a
+// thinking block, and the answers here do not need it.
+func generateConfig(name string) *genai.GenerateContentConfig {
+	if !isClaude(name) {
+		return nil
+	}
+	off := int32(0)
+	return &genai.GenerateContentConfig{ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: &off}}
 }
