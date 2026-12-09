@@ -131,3 +131,14 @@ func names(recs []EventRecord) []string {
 	}
 	return out
 }
+
+func TestOnlyApplicationStateIsKeptBesideWarnings(t *testing.T) {
+	b := NewEventBuffer(10)
+	b.Record(EventRecord{EventName: "a", Type: "Normal", Reason: "Pulled", InvolvedKind: "Pod", InvolvedName: "p"})
+	b.Record(EventRecord{EventName: "b", Type: "Normal", Reason: "ApplicationReady", ReportingController: StateReporter, InvolvedKind: "Application", InvolvedName: "demo-web"})
+	b.Record(EventRecord{EventName: "c", Type: "Warning", Reason: "Failed", InvolvedKind: "Pod", InvolvedName: "p"})
+	got := b.List()
+	if len(got) != 2 || got[0].Reason != "ApplicationReady" || got[1].Reason != "Failed" {
+		t.Fatalf("kept %+v, want the Application state event and the Warning only", got)
+	}
+}

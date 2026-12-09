@@ -62,12 +62,17 @@ func NewEventBuffer(cap int) *EventBuffer {
 	return &EventBuffer{cap: cap}
 }
 
-// Record adds or merges a Warning event.
+// StateReporter is the reporting controller of Application state events. They
+// are the one kind of non-Warning event the buffer keeps: a Warning says a
+// workload broke, an Application becoming Ready again says it recovered.
+const StateReporter = "application-controller"
+
+// Record adds or merges a Warning event, or an Application state event.
 func (b *EventBuffer) Record(r EventRecord) {
 	if b == nil {
 		return
 	}
-	if r.Type != "" && !strings.EqualFold(r.Type, "Warning") {
+	if r.Type != "" && !strings.EqualFold(r.Type, "Warning") && r.ReportingController != StateReporter {
 		return
 	}
 	if r.LastSeen.IsZero() {

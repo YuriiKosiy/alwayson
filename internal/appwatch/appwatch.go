@@ -28,7 +28,7 @@ import (
 var GVR = schema.GroupVersionResource{Group: "app.k8s.io", Version: "v1beta1", Resource: "applications"}
 
 // Reporter is the controller name the recorded events carry.
-const Reporter = "application-controller"
+const Reporter = observe.StateReporter
 
 // Issues is the part of the issue store the watcher uses.
 type Issues interface {
