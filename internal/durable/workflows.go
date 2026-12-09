@@ -3,6 +3,7 @@ package durable
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -596,8 +597,9 @@ func LoopWorkflow(ctx workflow.Context, in LoopInput) error {
 			workflow.GetLogger(ctx).Warn("loop could not look", "loop", in.Kind, "error", err)
 			continue
 		}
-		if material == "" {
-			continue
+		issues, _, _ := strings.Cut(material, patternsHeading)
+		if material == "" || !hasNewLine(issues, in.Seen) {
+			continue // the same problem going on is no reason for another spot
 		}
 		run := ReflectionWorkflow
 		if in.Kind == KindReasoning {
@@ -611,11 +613,24 @@ func LoopWorkflow(ctx workflow.Context, in LoopInput) error {
 		args := ReasoningInput{Model: in.Model, MaxSteps: in.MaxSteps, Material: material}
 		if err := workflow.ExecuteChildWorkflow(cctx, run, args).Get(ctx, nil); err != nil {
 			workflow.GetLogger(ctx).Warn("pass failed", "loop", in.Kind, "error", err)
+			continue
 		}
+		in.Seen = issues
 	}
 	for settings.ReceiveAsync(&in) {
 	}
 	return workflow.NewContinueAsNewError(ctx, LoopWorkflow, in)
+}
+
+// hasNewLine is whether lines holds one that seen does not.
+func hasNewLine(lines, seen string) bool {
+	old := strings.Split(seen, "\n")
+	for _, line := range strings.Split(lines, "\n") {
+		if !slices.Contains(old, line) {
+			return true
+		}
+	}
+	return false
 }
 
 // quiet is whether this run keeps the rooms to what matters.

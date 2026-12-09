@@ -69,6 +69,8 @@ func (r webRoom) Mirror(ctx context.Context, question, answer string) error {
 }
 
 // recentIssues is what the loops work on: the issues that changed within since.
+// A line holds nothing that moves while a problem merely goes on (a count, the
+// latest message): a loop starts a pass when a line is new.
 func recentIssues(store *issue.Store) func(time.Duration) string {
 	return func(since time.Duration) string {
 		var lines []string
@@ -77,11 +79,11 @@ func recentIssues(store *issue.Store) func(time.Duration) string {
 				continue
 			}
 			note := ""
-			if n := len(iss.Events); n > 0 {
-				note = truncateLine(iss.Events[n-1].Note, 200)
+			if len(iss.Events) > 0 {
+				note = truncateLine(iss.Events[0].Note, 200)
 			}
-			lines = append(lines, fmt.Sprintf("%s %s %s %s/%s severity %s, %s, %d events: %s", iss.ID, issue.StatusOf(iss),
-				iss.Key.Service, iss.Key.InvolvedNamespace, iss.Key.InvolvedName, iss.Severity, iss.Key.Reason, len(iss.Events), note))
+			lines = append(lines, fmt.Sprintf("%s %s %s %s/%s severity %s, %s: %s", iss.ID, issue.StatusOf(iss),
+				iss.Key.Service, iss.Key.InvolvedNamespace, iss.Key.InvolvedName, iss.Severity, iss.Key.Reason, note))
 		}
 		sort.Strings(lines)
 		return strings.Join(lines, "\n")

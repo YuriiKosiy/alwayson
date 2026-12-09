@@ -605,8 +605,11 @@ func TestALoopStartsAPassOnlyWhenSomethingChanged(t *testing.T) {
 	e.OnActivity(leaderActs.Material, mock.Anything, KindReflection, mock.Anything).Return(
 		func(context.Context, string, time.Duration) (string, error) {
 			looks++
-			if looks == 2 {
+			switch looks {
+			case 2, 3: // the same problem, still going on
 				return "Issues:\niss-1 demo-web", nil
+			case 4:
+				return "Issues:\niss-1 demo-web\niss-2 demo-api", nil
 			}
 			return "", nil
 		})
@@ -617,13 +620,13 @@ func TestALoopStartsAPassOnlyWhenSomethingChanged(t *testing.T) {
 			return Report{}, nil
 		})
 	e.RegisterWorkflow(LoopWorkflow)
-	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalLoop, LoopInput{Kind: KindReflection}) }, 35*time.Minute)
+	e.RegisterDelayedCallback(func() { e.SignalWorkflow(SignalLoop, LoopInput{Kind: KindReflection}) }, 55*time.Minute)
 
 	e.ExecuteWorkflow(LoopWorkflow, LoopInput{Kind: KindReflection, Every: 10 * time.Minute, Model: fake})
 
 	require.NoError(t, e.GetWorkflowError())
-	require.Equal(t, 3, looks)
-	require.Equal(t, []string{"Issues:\niss-1 demo-web"}, passes)
+	require.Equal(t, 5, looks)
+	require.Equal(t, []string{"Issues:\niss-1 demo-web", "Issues:\niss-1 demo-web\niss-2 demo-api"}, passes)
 }
 
 func TestReflectionGivesASpotTheIssues(t *testing.T) {

@@ -131,6 +131,7 @@ type LoopInput struct {
 	Every    time.Duration // 0 ends the loop
 	Model    string
 	MaxSteps int
+	Seen     string `json:",omitempty"` // the issue lines of the last pass
 }
 
 // ReasoningInput is one pass, of reflection or reasoning.

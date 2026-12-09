@@ -190,6 +190,9 @@ func (a *LeaderActivities) Remember(ctx context.Context, kind, about, workflowID
 }
 
 // Material is what one loop works on: for reflection the issues that changed,
+// patternsHeading starts the second part of what a reasoning pass is given.
+const patternsHeading = "\n\nPatterns in memory:"
+
 // for reasoning those and the patterns in memory. Empty means nothing is new.
 func (a *LeaderActivities) Material(ctx context.Context, kind string, since time.Duration) (string, error) {
 	if a.deps.Issues == nil {
@@ -205,7 +208,7 @@ func (a *LeaderActivities) Material(ctx context.Context, kind string, since time
 		if err != nil {
 			return "", err
 		}
-		out += "\n\nPatterns in memory:\n" + strings.Join(notes, "\n")
+		out += patternsHeading + "\n" + strings.Join(notes, "\n")
 	}
 	return truncate(out, 8000), nil
 }
