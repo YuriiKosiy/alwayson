@@ -34,11 +34,13 @@ const spotSystem = "You are a spot: a worker of alwayson, a read-only Kubernetes
 
 var tasks = map[string]string{
 	KindReflection: "Task: find the patterns in the issues you are given: what they share, what causes what, what is noise. " +
-		"Check with your tools. Save each pattern worth keeping with the remember tool, type pattern.",
+		"Check with your tools. Save each pattern worth keeping with the remember tool, in a type that tool accepts, " +
+		"and start the note with \"Pattern:\" so it can be found.",
 	KindRCA: "Task: find the root cause of the problem you are given. Early on, give your first hypothesis " +
 		"with report_progress and hypothesis=true, then check it.",
 	KindReasoning: "Task: from the issues and patterns you are given, build knowledge that helps decide next time. " +
-		"Save what is worth keeping with the remember tool, type knowledge.",
+		"Save what is worth keeping with the remember tool, in a type that tool accepts, " +
+		"and start the note with \"Knowledge:\" so it can be found.",
 	KindWatch: "Task: check whether a known problem is still there, then state your finding with report_verdict.",
 }
 
