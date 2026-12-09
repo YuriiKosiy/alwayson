@@ -42,6 +42,8 @@ type Message struct {
 	Body    string
 	ReplyTo string // the message this one answers
 	Final   bool   // the answer that ends a task
+	Details string // the whole task, which chat clients do not show
+	Job     string // the job a task belongs to
 }
 
 type apiError struct {
@@ -266,13 +268,10 @@ func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, str
 			Join map[string]struct {
 				Timeline struct {
 					Events []struct {
-						EventID string `json:"event_id"`
-						Type    string `json:"type"`
-						Sender  string `json:"sender"`
-						Content struct {
-							MsgType string `json:"msgtype"`
-							Body    string `json:"body"`
-						} `json:"content"`
+						EventID string  `json:"event_id"`
+						Type    string  `json:"type"`
+						Sender  string  `json:"sender"`
+						Content content `json:"content"`
 					} `json:"events"`
 				} `json:"timeline"`
 			} `json:"join"`
@@ -296,7 +295,7 @@ func (c *Client) Sync(ctx context.Context, sender, since string) ([]Message, str
 		for room, r := range out.Rooms.Join {
 			for _, e := range r.Timeline.Events {
 				if e.Type == "m.room.message" && e.Content.MsgType == "m.text" {
-					msgs = append(msgs, Message{ID: e.EventID, Room: room, Sender: e.Sender, Body: e.Content.Body})
+					msgs = append(msgs, e.Content.message(e.EventID, room, e.Sender))
 				}
 			}
 		}

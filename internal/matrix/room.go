@@ -14,6 +14,41 @@ func (c *Client) JoinOpen(ctx context.Context, room, localpart string) error {
 	return c.do(ctx, http.MethodPost, api+"/join/"+url.PathEscape(room), localpart, map[string]any{}, nil)
 }
 
+// content is a message's content as this package reads it.
+type content struct {
+	MsgType   string `json:"msgtype"`
+	Body      string `json:"body"`
+	Final     bool   `json:"dev.alwayson.final"`
+	Details   string `json:"dev.alwayson.details"`
+	Job       string `json:"dev.alwayson.job"`
+	RelatesTo struct {
+		InReplyTo struct {
+			EventID string `json:"event_id"`
+		} `json:"m.in_reply_to"`
+	} `json:"m.relates_to"`
+}
+
+func (c content) message(id, room, sender string) Message {
+	return Message{ID: id, Room: room, Sender: sender, Body: c.Body, ReplyTo: c.RelatesTo.InReplyTo.EventID,
+		Final: c.Final, Details: c.Details, Job: c.Job}
+}
+
+// Event reads one message of a room.
+func (c *Client) Event(ctx context.Context, localpart, room, id string) (Message, error) {
+	var out struct {
+		Sender  string  `json:"sender"`
+		Content content `json:"content"`
+	}
+	err := c.do(ctx, http.MethodGet, api+"/rooms/"+url.PathEscape(room)+"/event/"+url.PathEscape(id), localpart, nil, &out)
+	return out.Content.message(id, room, out.Sender), err
+}
+
+// Task posts a task: a short line people see, with the whole of it and its job
+// beside it. It returns the message's id.
+func (c *Client) Task(ctx context.Context, room, localpart, txn, line, details, job string) (string, error) {
+	return c.send(ctx, room, localpart, txn, map[string]any{"msgtype": "m.text", "body": line, "dev.alwayson.details": details, "dev.alwayson.job": job})
+}
+
 // Say posts a text, optionally as the reply to a message, and returns its id.
 // final marks the answer that ends a task. The same txn sends once.
 func (c *Client) Say(ctx context.Context, room, localpart, txn, text, replyTo string, final bool) (string, error) {
@@ -24,6 +59,10 @@ func (c *Client) Say(ctx context.Context, room, localpart, txn, text, replyTo st
 	if final {
 		content[finalKey] = true
 	}
+	return c.send(ctx, room, localpart, txn, content)
+}
+
+func (c *Client) send(ctx context.Context, room, localpart, txn string, content map[string]any) (string, error) {
 	var out struct {
 		EventID string `json:"event_id"`
 	}
@@ -38,19 +77,10 @@ const finalKey = "dev.alwayson.final"
 func (c *Client) History(ctx context.Context, localpart, room string, limit int) ([]Message, error) {
 	var out struct {
 		Chunk []struct {
-			EventID string `json:"event_id"`
-			Type    string `json:"type"`
-			Sender  string `json:"sender"`
-			Content struct {
-				MsgType   string `json:"msgtype"`
-				Body      string `json:"body"`
-				Final     bool   `json:"dev.alwayson.final"`
-				RelatesTo struct {
-					InReplyTo struct {
-						EventID string `json:"event_id"`
-					} `json:"m.in_reply_to"`
-				} `json:"m.relates_to"`
-			} `json:"content"`
+			EventID string  `json:"event_id"`
+			Type    string  `json:"type"`
+			Sender  string  `json:"sender"`
+			Content content `json:"content"`
 		} `json:"chunk"`
 	}
 	path := api + "/rooms/" + url.PathEscape(room) + "/messages?dir=b&limit=" + strconv.Itoa(limit)
@@ -62,8 +92,7 @@ func (c *Client) History(ctx context.Context, localpart, room string, limit int)
 		if e.Type != "m.room.message" || e.Content.MsgType != "m.text" {
 			continue
 		}
-		msgs = append(msgs, Message{ID: e.EventID, Room: room, Sender: e.Sender, Body: e.Content.Body,
-			ReplyTo: e.Content.RelatesTo.InReplyTo.EventID, Final: e.Content.Final})
+		msgs = append(msgs, e.Content.message(e.EventID, room, e.Sender))
 	}
 	slices.Reverse(msgs)
 	return msgs, nil

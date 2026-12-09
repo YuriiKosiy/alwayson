@@ -24,6 +24,7 @@ const (
 	changeWatchGoesOn   = "watch-goes-on-after-a-failed-check"
 	changeSayLoopFailed = "loops-say-why-they-failed"
 	changeTalk          = "spots-talk-in-rooms"
+	changeQuiet         = "rooms-hold-only-what-matters"
 )
 
 // maxFailedChecks ends a watch that cannot look any more.
@@ -132,7 +133,8 @@ func (a *spot) run(ctx workflow.Context, in SpotInput, onProgress func(Progress)
 	a.talked = false
 	if a.room != "" && workflow.GetVersion(ctx, changeTalk, workflow.DefaultVersion, 1) == 1 {
 		var request string
-		if err := workflow.ExecuteActivity(chatCtx(ctx), leaderActs.Ask, a.room, in.Goal).Get(ctx, &request); err != nil {
+		job := workflow.GetInfo(ctx).WorkflowExecution.ID
+		if err := workflow.ExecuteActivity(chatCtx(ctx), leaderActs.Ask, a.room, taskLine(in, job), in.Goal, job).Get(ctx, &request); err != nil {
 			workflow.GetLogger(ctx).Warn("task not written to the room", "error", err)
 		} else if request != "" {
 			in.Room, in.Request, a.talked = a.room, request, true
@@ -310,9 +312,11 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		return fail(err)
 	}
 	agent_, st.Agent = a, a.name
-	req.Room = openRoom(ctx, busRoomPrefix+workflow.GetInfo(ctx).WorkflowExecution.ID, "RCA: "+req.Subject)
+	req.Room = openRoom(ctx, rcaRoom, "Investigations")
 	a.room = req.Room
-	post(ctx, req.Room, leaderUser, fmt.Sprintf("Investigate: %s (namespace %s). %s, it is yours.", req.Subject, orAll(req.Namespace), a.name))
+	if !quiet(ctx) {
+		post(ctx, req.Room, leaderUser, fmt.Sprintf("Investigate: %s (namespace %s). %s, it is yours.", req.Subject, orAll(req.Namespace), a.name))
+	}
 	stopped := false
 	stop := func() {
 		if !stopped {
@@ -352,7 +356,9 @@ func RCAWorkflow(ctx workflow.Context, req RCARequest) (Report, error) {
 		id := "watch-" + workflow.GetInfo(ctx).WorkflowExecution.ID
 		cctx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{WorkflowID: id, TaskQueue: LeaderQueue})
 		st.State, st.Watch, report.Started = "watching", id, id
-		post(ctx, req.Room, leaderUser, "I will keep watching it. Write here to ask for a check now, or write stop.")
+		if !quiet(ctx) {
+			post(ctx, req.Room, leaderUser, "I will keep watching it. Write here to ask for a check now, or write stop.")
+		}
 		watch := workflow.ExecuteChildWorkflow(cctx, WatchWorkflow, WatchInput{
 			Subject: req.Subject, Namespace: req.Namespace, Object: req.Object, Report: text, Room: req.Room, Model: req.Model, Every: req.Every, For: req.For, MaxSteps: req.MaxSteps,
 		})
@@ -508,7 +514,11 @@ func WatchWorkflow(ctx workflow.Context, in WatchInput) (Report, error) {
 	if n := len(st.Checks); n > 0 {
 		text += ". " + st.Checks[n-1]
 	}
-	post(ctx, in.Room, leaderUser, text)
+	if quiet(ctx) {
+		tellTeam(ctx, "Watch ended. "+truncate(text, 600))
+	} else {
+		post(ctx, in.Room, leaderUser, text)
+	}
 	remember(ctx, KindWatch, in.Subject, text)
 	return Report{Kind: KindWatch, Text: text}, nil
 }
@@ -670,11 +680,17 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 		return Report{}, err
 	}
 	remember(ctx, KindReflection, "cluster", res.Text)
-	team := openRoom(ctx, teamRoom, "alwayson team")
-	if a.talked {
-		post(ctx, team, leaderUser, "Reflection: "+truncate(res.Text, 1500))
-	} else {
-		post(ctx, team, spotUser(a.name), res.Text)
+	// The reflection itself is in the spot's room; the team gets the decisions
+	// that start something.
+	calm := quiet(ctx)
+	team := ""
+	if !calm {
+		team = openRoom(ctx, teamRoom, "alwayson team")
+		if a.talked {
+			post(ctx, team, leaderUser, "Reflection: "+truncate(res.Text, 1500))
+		} else {
+			post(ctx, team, spotUser(a.name), res.Text)
+		}
 	}
 	report := Report{Kind: KindReflection, Agent: a.name, Text: res.Text, Steps: a.steps}
 	e, err := decide(ctx, in.Model, situation+"\nYour reflection spot found:\n"+truncate(res.Text, 6000))
@@ -685,12 +701,33 @@ func reflectOnce(ctx workflow.Context, in ReflectionInput, obs []Observation) (R
 		report.Started = escalate(ctx, in, e)
 	}
 	switch {
+	case report.Started != "" && calm:
+		tellTeam(ctx, "Investigating: "+e.Subject+" ("+report.Started+")")
 	case report.Started != "":
 		post(ctx, team, leaderUser, "Decision: investigate. "+e.Reason+" ("+report.Started+")")
-	default:
+	case !calm:
 		post(ctx, team, leaderUser, "Decision: nothing new to start. "+e.Reason)
 	}
 	return report, nil
+}
+
+// quiet is whether this run keeps the rooms to what matters.
+func quiet(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, changeQuiet, workflow.DefaultVersion, 1) == 1
+}
+
+// taskLine is the one line people read for a task.
+func taskLine(in SpotInput, job string) string {
+	first, _, _ := strings.Cut(in.Goal, "\n")
+	switch in.Kind {
+	case KindReflection:
+		return "Task: check the new cluster events."
+	case KindReasoning:
+		return "Task: routine review of the cluster."
+	case KindWatch:
+		return "Task: is it still broken? " + truncate(strings.TrimPrefix(first, "Problem: "), 160) + " [" + job + "]"
+	}
+	return "Task: " + truncate(strings.TrimPrefix(first, "Problem: "), 160) + " [" + job + "]"
 }
 
 // tellTeam is the leader speaking to people.
@@ -731,7 +768,9 @@ func ReasoningWorkflow(ctx workflow.Context, in ReasoningInput) (Report, error) 
 	text := res.Text
 	remember(ctx, KindReasoning, "cluster", text)
 	if a.talked {
-		tellTeam(ctx, "Routine review: "+truncate(text, 1500))
+		if !quiet(ctx) {
+			tellTeam(ctx, "Routine review: "+truncate(text, 1500))
+		}
 	} else {
 		post(ctx, openRoom(ctx, teamRoom, "alwayson team"), spotUser(a.name), text)
 	}

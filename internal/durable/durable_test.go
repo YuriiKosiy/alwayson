@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -474,7 +476,6 @@ func TestWhatIsWrittenInTheRoomReachesTheSpot(t *testing.T) {
 	var r Report
 	require.NoError(t, e.GetWorkflowResult(&r))
 	require.Equal(t, "heard: look at the registry", r.Text)
-	require.Contains(t, posts[0], "leader: Investigate: x")
 	require.Contains(t, posts, "spot: still looking")
 	require.Contains(t, posts, "spot: heard: look at the registry")
 }
@@ -544,4 +545,44 @@ func TestAWatchThatCannotLookGivesUp(t *testing.T) {
 	require.NoError(t, e.GetWorkflowResult(&r))
 	require.Contains(t, r.Text, "could not be checked")
 	e.AssertNumberOfCalls(t, "Suspend", maxFailedChecks-1)
+}
+
+func TestNoTracesNoSpend(t *testing.T) {
+	status := http.StatusServiceUnavailable
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/v1/traces", r.URL.Path)
+		require.Equal(t, "Bearer tok", r.Header.Get("Authorization"))
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	t.Setenv("OTLP_TOKEN", "tok")
+	tr, err := newTraces(Options{OTLPEndpoint: srv.URL})
+	require.NoError(t, err)
+	tasks := &fakeTasks{}
+	a := spawner(t, tasks)
+	a.traces = tr
+
+	require.ErrorContains(t, a.Spawn(context.Background(), "ao-rca-1"), "nothing was spent")
+	require.Empty(t, tasks.calls, "no spot is started")
+
+	status, tr.at = http.StatusOK, time.Time{}
+	require.NoError(t, a.Spawn(context.Background(), "ao-rca-1"))
+	require.Equal(t, []string{"create", "resume"}, tasks.calls)
+
+	_, err = newTraces(Options{})
+	require.Error(t, err, "no endpoint, no spend")
+}
+
+func TestTheLeaderAnswersASimpleQuestionItself(t *testing.T) {
+	var asked string
+	l := &Leader{o: Options{Model: "m"}, activities: &LeaderActivities{}, decider: func(_ context.Context, model, _, known, message string) (Front, error) {
+		asked = known + "|" + message
+		return Front{Answer: "I run " + model + "."}, nil
+	}}
+
+	said, err := l.hear(context.Background(), "c", "which model are you running")
+
+	require.NoError(t, err)
+	require.Equal(t, "I run m.", said)
+	require.Contains(t, asked, "You run model m.")
 }

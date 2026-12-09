@@ -32,6 +32,7 @@ type LeaderDeps struct {
 	Snapshot func() string                                             // open issues and recent warnings; empty: nothing to review
 	Recall   func(ctx context.Context, query string) ([]string, error) // x-ray memory
 	Tasks    Tasks                                                     // nil: ax-server at --ax-server
+	Decide   Decider                                                   // nil: the model
 	Check    ObjectChecker                                             // nil: a watch has only the spot's word
 }
 
@@ -42,6 +43,7 @@ type LeaderActivities struct {
 	deps   LeaderDeps
 	client client.Client
 	matrix *matrix.Client // nil: no messenger
+	traces *traces        // nil only in tests
 }
 
 // Awareness is what the leader decides on: the observations, what x-ray
@@ -106,6 +108,12 @@ func (a *LeaderActivities) Spawn(ctx context.Context, name string) error {
 	_, found, err := a.deps.Tasks.State(ctx, name)
 	if err != nil {
 		return err
+	}
+	// A spot costs money: none is started or woken while it cannot be accounted for.
+	if a.traces != nil {
+		if err := a.traces.up(ctx); err != nil {
+			return noTraces(err)
+		}
 	}
 	if !found {
 		// Every spot has its own rate limit, so the number of spots is what
@@ -209,6 +217,10 @@ type Leader struct {
 	mu      sync.Mutex
 	pending []Observation // seen and not yet sent to the reflection loop
 	arrived chan struct{}
+
+	traces     *traces // nil only in tests
+	decider    Decider
+	activities *LeaderActivities
 }
 
 type clientHolder struct{ c client.Client }
@@ -219,7 +231,16 @@ var ErrNotReady = errors.New("temporal is not connected yet")
 // StartLeader runs the leader's worker, the reasoning schedule and the
 // observation feed in the background until ctx ends.
 func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
-	l := &Leader{o: o, arrived: make(chan struct{}, 1)}
+	l := &Leader{o: o, arrived: make(chan struct{}, 1), decider: deps.Decide}
+	if l.decider == nil {
+		l.decider = genaiDecider
+	}
+	t, err := newTraces(o)
+	if err != nil {
+		o.Log.Error().Err(err).Str("component", "durable").Msg("no traces, no spend: the loops are off")
+		return l
+	}
+	l.traces = t
 	if deps.Tasks == nil {
 		tasks, err := newAXTasks(o.AXServer)
 		if err != nil {
@@ -229,6 +250,20 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		deps.Tasks = tasks
 	}
 	go func() {
+		for t.up(ctx) != nil {
+			o.Log.Warn().Err(t.up(ctx)).Str("component", "durable").Msg("no traces, no spend: waiting for ego")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(20 * time.Second):
+			}
+		}
+		flush, err := t.start(ctx, "alwayson-leader", o.Tenant)
+		if err != nil {
+			o.Log.Error().Err(err).Str("component", "durable").Msg("no traces, no spend: the loops are off")
+			return
+		}
+		defer flush()
 		c, err := dial(ctx, o)
 		if err != nil {
 			return
@@ -244,11 +279,12 @@ func StartLeader(ctx context.Context, o Options, deps LeaderDeps) *Leader {
 		if err != nil {
 			o.Log.Error().Err(err).Str("component", "matrix").Msg("messenger off")
 		}
-		activities := &LeaderActivities{o: o, deps: deps, client: c, matrix: messenger}
+		activities := &LeaderActivities{o: o, deps: deps, client: c, matrix: messenger, traces: t}
+		l.activities = activities
 		alerts := &retryAlerts{log: o.Log, tell: activities.alert}
 		w := worker.New(c, LeaderQueue, worker.Options{
 			Plugins:      []worker.Plugin{plugin},
-			Interceptors: []interceptor.WorkerInterceptor{alerts},
+			Interceptors: []interceptor.WorkerInterceptor{&spendGate{t: t}, alerts},
 		})
 		w.RegisterWorkflow(RCAWorkflow)
 		w.RegisterWorkflow(ReflectionWorkflow)

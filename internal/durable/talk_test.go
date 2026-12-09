@@ -85,8 +85,9 @@ func (h *homeserver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // reader answers with what it was told, so a test can see what reached it.
 type reader struct {
-	hs   *homeserver
-	task string
+	hs    *homeserver
+	task  string
+	calls int
 }
 
 func (m *reader) Name() string { return fake }
@@ -102,15 +103,18 @@ func (m *reader) GenerateContent(_ context.Context, req *model.LLMRequest, _ boo
 	}
 	return func(yield func(*model.LLMResponse, error) bool) {
 		m.task = heard[0]
+		m.calls++
 		for _, h := range heard {
-			if said, ok := strings.CutPrefix(h, "Message from operator: "); ok {
+			if said, ok := strings.CutPrefix(h, "Message from operator: "); ok && m.calls > 3 {
 				yield(text("root cause found; you said: "+said), nil)
 				return
 			}
 		}
 		// A person writes while the spot is working.
-		m.hs.say("!bus-default-test-workflow-id", "@operator:abox", "look at the registry")
-		yield(call("report_progress", map[string]any{"note": "checking events"}), nil)
+		if m.calls == 1 {
+			m.hs.say("!bus-rca", "@operator:abox", "look at the registry")
+		}
+		yield(call("report_progress", map[string]any{"note": fmt.Sprintf("guess %d", m.calls), "hypothesis": true}), nil)
 	}
 }
 
@@ -129,7 +133,7 @@ func TestLeaderAndSpotTalkInTheRoom(t *testing.T) {
 	require.NoError(t, err)
 	acts.Register(e)
 	e.RegisterActivity(&LeaderActivities{matrix: client, o: Options{MatrixOperator: "operator"}})
-	(&spotRoom{m: client, user: "spot-ao-rca-1"}).register(e.RegisterActivityWithOptions)
+	(&spotRoom{m: client, user: "spot-" + roleOf("ao-rca-1"), operator: "operator"}).register(e.RegisterActivityWithOptions)
 	e.RegisterWorkflowWithOptions((&spotHost{}).Run, workflow.RegisterOptions{Name: SpotWorkflowName})
 	e.RegisterWorkflow(RCAWorkflow)
 	spawns(e)
@@ -143,11 +147,12 @@ func TestLeaderAndSpotTalkInTheRoom(t *testing.T) {
 	require.Equal(t, "root cause found; you said: look at the registry", r.Text, "the leader read the answer in the room")
 	require.Contains(t, llm.task, "web is down", "the spot read its task in the room")
 
-	room := hs.in("!bus-default-test-workflow-id")
-	joined := strings.Join(room, "\n")
-	require.Contains(t, joined, "alwayson: Problem: web is down")
-	require.Contains(t, joined, "spot-ao-rca-1: On it.")
-	require.Contains(t, joined, "spot-ao-rca-1: checking events")
-	require.Contains(t, joined, "spot-ao-rca-1: root cause found")
+	room := hs.in("!bus-rca")
+	require.Equal(t, []string{
+		"alwayson: Task: web is down [default-test-workflow-id]",
+		"operator: look at the registry",
+		"spot-rca: First guess: guess 1",
+		"spot-rca: root cause found; you said: look at the registry",
+	}, room, "four lines: the task, the person, one guess, the answer")
 	require.NotContains(t, strings.Join(hs.in("!alwayson"), "\n"), "spot-", "spots stay out of the team room")
 }

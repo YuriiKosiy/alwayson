@@ -16,13 +16,27 @@ import (
 	"github.com/triageagent-dev/alwayson/internal/matrix"
 )
 
-// The rooms a leader and a spot talk in. One for each investigation, one for
-// all reflections and one for all reviews.
+// The rooms a leader and spots talk in: one for each kind of work, not one for
+// each job. RCA and watch spots share the investigation room.
 const (
 	busRoomPrefix  = "bus-"
 	reflectionRoom = busRoomPrefix + "reflection"
 	reviewRoom     = busRoomPrefix + "review"
+	rcaRoom        = busRoomPrefix + "rca"
 )
+
+// roleOf is the fixed identity of a spot, from its task name ao-<kind>-<id>:
+// every job of a kind speaks as the same Matrix user.
+func roleOf(task string) string {
+	parts := strings.Split(task, "-")
+	if len(parts) < 2 {
+		return "worker"
+	}
+	if parts[1] == KindReasoning {
+		return "review"
+	}
+	return parts[1]
+}
 
 // Names of the spot's own room activities.
 const (
@@ -35,8 +49,9 @@ const maxRoomText = 24000
 
 // spotRoom is a spot's own access to Matrix, as its own user.
 type spotRoom struct {
-	m    *matrix.Client
-	user string
+	m        *matrix.Client
+	user     string
+	operator string // whose words a spot takes
 }
 
 func (s *spotRoom) register(register func(any, activity.RegisterOptions)) {
@@ -47,7 +62,7 @@ func (s *spotRoom) register(register func(any, activity.RegisterOptions)) {
 
 // Task joins the room and reads the task the leader wrote there.
 func (s *spotRoom) Task(ctx context.Context, room, request string) (string, error) {
-	if err := s.m.EnsureUser(ctx, s.user, strings.TrimPrefix(s.user, "spot-")+" (spot)"); err != nil {
+	if err := s.m.EnsureUser(ctx, s.user, strings.TrimPrefix(s.user, "spot-")+" spot"); err != nil {
 		return "", matrixRetry(err)
 	}
 	if err := s.m.JoinOpen(ctx, room, s.user); err != nil {
@@ -59,6 +74,9 @@ func (s *spotRoom) Task(ctx context.Context, room, request string) (string, erro
 	}
 	for _, msg := range msgs {
 		if msg.ID == request {
+			if msg.Details != "" {
+				return msg.Details, nil
+			}
 			return msg.Body, nil
 		}
 	}
@@ -72,9 +90,11 @@ func (s *spotRoom) Say(ctx context.Context, room, text, replyTo string, final bo
 	return matrixRetry(err)
 }
 
-// News returns what others wrote after the message seen.
-func (s *spotRoom) News(ctx context.Context, room, seen string) ([]matrix.Message, error) {
-	msgs, err := s.m.History(ctx, s.user, room, 30)
+// News returns what the operator wrote for this task after the message seen:
+// an answer to the task itself, or a message to the room at large. The room is
+// shared with other jobs, so nothing else is taken.
+func (s *spotRoom) News(ctx context.Context, room, request, seen string) ([]matrix.Message, error) {
+	msgs, err := s.m.History(ctx, s.user, room, 50)
 	if err != nil {
 		return nil, matrixRetry(err)
 	}
@@ -86,7 +106,7 @@ func (s *spotRoom) News(ctx context.Context, room, seen string) ([]matrix.Messag
 	}
 	var out []matrix.Message
 	for _, msg := range msgs {
-		if matrix.Localpart(msg.Sender) != s.user {
+		if matrix.Localpart(msg.Sender) == s.operator && (msg.ReplyTo == "" || msg.ReplyTo == request) {
 			msg.Body = truncate(msg.Body, 2000)
 			out = append(out, msg)
 		}
@@ -104,13 +124,15 @@ func roomActivity(ctx workflow.Context) workflow.Context {
 	})
 }
 
-// Ask writes a task in a room and returns the message's id.
-func (a *LeaderActivities) Ask(ctx context.Context, room, text string) (string, error) {
+// Ask writes a task in a room and returns the message's id. line is what people
+// read; details is the whole task, for the spot.
+func (a *LeaderActivities) Ask(ctx context.Context, room, line, details, job string) (string, error) {
 	if a.matrix == nil || room == "" {
 		return "", nil
 	}
 	info := activity.GetInfo(ctx)
-	id, err := a.matrix.Say(ctx, room, leaderUser, info.WorkflowExecution.RunID+"-"+info.ActivityID, truncate(text, maxRoomText), "", false)
+	id, err := a.matrix.Task(ctx, room, leaderUser, info.WorkflowExecution.RunID+"-"+info.ActivityID,
+		truncate(line, 300), truncate(details, maxRoomText), job)
 	return id, matrixRetry(err)
 }
 

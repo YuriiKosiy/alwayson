@@ -125,6 +125,7 @@ func run() error {
 
 	durableOpts.Log = log
 	durableOpts.Model = cfg.ReflectionModel
+	durableOpts.Tenant = cfg.Workspace
 	if durableOpts.AgentQueue != "" {
 		// A spot: an ADK agent on its own task queue, with its own MCP clients.
 		allow := cfg.AllowToolsFor()

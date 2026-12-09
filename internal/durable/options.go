@@ -44,6 +44,11 @@ type Options struct {
 	MatrixTokenHeader string
 	MatrixOperator    string
 
+	OTLPEndpoint    string
+	OTLPTokenFile   string
+	OTLPTokenHeader string
+	Tenant          string // set by the caller: the workspace
+
 	AXServer string
 	MaxSpots int
 
@@ -71,6 +76,9 @@ func (o *Options) AddFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.MatrixTokenFile, "matrix-token-file", "", "file with the application service's as_token")
 	fs.StringVar(&o.MatrixTokenHeader, "matrix-token-header", "", "header that carries the token instead of Authorization (a spot: a gateway turns it into one)")
 	fs.StringVar(&o.MatrixOperator, "matrix-operator", "operator", "user who is invited to every room and may write to jobs")
+	fs.StringVar(&o.OTLPEndpoint, "otlp-endpoint", "", "ego's OTLP/HTTP base URL; without it no model is called")
+	fs.StringVar(&o.OTLPTokenFile, "otlp-token-file", "", "file with ego's OTLP token")
+	fs.StringVar(&o.OTLPTokenHeader, "otlp-token-header", "", "header that carries the token instead of Authorization (a spot: a gateway turns it into one)")
 	fs.StringVar(&o.AXServer, "ax-server", os.Getenv("AX_SERVER"), "ax-server's address, where the leader makes spots")
 	fs.IntVar(&o.MaxSpots, "max-spots", 4, "spots working at once; more jobs wait; 0 is no limit")
 	fs.IntVar(&o.MaxSteps, "agent-max-steps", defaultMaxSteps, "model calls one spot task may make")

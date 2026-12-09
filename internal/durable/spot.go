@@ -27,7 +27,7 @@ const spotSystem = "You are a spot: a worker of alwayson, a read-only Kubernetes
 	"Use your tools to look at the cluster and at x-ray memory; never guess a fact you can read. " +
 	"You cannot change anything. Report milestones to your leader with report_progress as you go. " +
 	"Answer in plain, short text: what is wrong, the evidence, and what a person should do next. " +
-	"A person may write to you while you work: take it into account and answer them with report_progress. " +
+	"A person may write to you while you work: take it into account and answer them in your final answer. " +
 	"Say so when you do not know. "
 
 var tasks = map[string]string{
@@ -153,7 +153,6 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		}
 		return true
 	}
-	say(ctx, "On it.", false)
 	tell := func(p Progress) {
 		if parent := workflow.GetInfo(ctx).ParentWorkflowExecution; parent != nil {
 			// Not waited for: a leader that is away must not hold up the work.
@@ -168,8 +167,9 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 	var findings []string
 	progress, err := functiontool.New(functiontool.Config{Name: "report_progress", Description: "Tell your leader a milestone."},
 		func(toolCtx agent.Context, a progressArgs) (map[string]any, error) {
-			if wctx, ok := googleadk.WorkflowContext(toolCtx); ok {
-				say(wctx, a.Note, false)
+			// The room gets the first guess only; every note is in the job's status.
+			if wctx, ok := googleadk.WorkflowContext(toolCtx); ok && a.Hypothesis && st.Hypothesis == "" {
+				say(wctx, "First guess: "+a.Note, false)
 			}
 			st.Steps = append(st.Steps, Step{Do: a.Note})
 			findings = append(findings, a.Note)
@@ -217,7 +217,7 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 	inbox := func(callCtx agent.Context) []string {
 		if wctx, ok := googleadk.WorkflowContext(callCtx); ok && talking {
 			var news []matrix.Message
-			if err := workflow.ExecuteActivity(roomActivity(wctx), actRoomNews, in.Room, seen).Get(wctx, &news); err != nil {
+			if err := workflow.ExecuteActivity(roomActivity(wctx), actRoomNews, in.Room, in.Request, seen).Get(wctx, &news); err != nil {
 				workflow.GetLogger(wctx).Warn("room not read", "error", err)
 			}
 			for _, m := range news {
@@ -238,7 +238,7 @@ func (h *spotHost) Run(ctx workflow.Context, in SpotInput) (SpotResult, error) {
 		limit = defaultMaxSteps
 	}
 	text, err := adkAgent{
-		name: "spot", instruction: spotSystem + tasks[in.Kind] + fmt.Sprintf(" You have at most %d steps: answer as soon as you know.", limit), model: in.Model, goal: in.Goal,
+		name: agentOf(in.Kind), instruction: spotSystem + tasks[in.Kind] + fmt.Sprintf(" You have at most %d steps: answer as soon as you know.", limit), model: in.Model, goal: in.Goal,
 		tools: tools, toolsets: toolsets, maxCalls: in.MaxCalls, progress: note,
 		guard: func(t string, args map[string]any) error { return h.guard(from[t], args) },
 		inbox: inbox,
@@ -299,6 +299,15 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	if err != nil {
 		return err
 	}
+	t, err := newTraces(o)
+	if err != nil {
+		return fmt.Errorf("no traces, no spend: %w", err)
+	}
+	flush, err := t.start(ctx, "alwayson-spot-"+roleOf(o.AgentQueue), o.Tenant)
+	if err != nil {
+		return err
+	}
+	defer flush()
 	c, err := dial(ctx, o)
 	if err != nil {
 		return err
@@ -306,13 +315,13 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	defer c.Close()
 	w := worker.New(c, o.AgentQueue, worker.Options{
 		Plugins:                            []worker.Plugin{plugin},
-		Interceptors:                       []interceptor.WorkerInterceptor{&retryAlerts{log: o.Log}},
+		Interceptors:                       []interceptor.WorkerInterceptor{&spendGate{t: t}, &retryAlerts{log: o.Log}},
 		MaxConcurrentActivityExecutionSize: 4,
 		TaskQueueActivitiesPerSecond:       2,
 	})
 	w.RegisterWorkflowWithOptions(host.Run, workflow.RegisterOptions{Name: SpotWorkflowName})
 	if cfg.Matrix != nil {
-		(&spotRoom{m: cfg.Matrix, user: spotUser(o.AgentQueue)}).register(w.RegisterActivityWithOptions)
+		(&spotRoom{m: cfg.Matrix, user: "spot-" + roleOf(o.AgentQueue), operator: o.MatrixOperator}).register(w.RegisterActivityWithOptions)
 	}
 	if err := w.Start(); err != nil {
 		return err
@@ -321,4 +330,12 @@ func RunSpot(ctx context.Context, o Options, cfg SpotConfig) error {
 	o.Log.Info().Str("component", "durable").Str("taskQueue", o.AgentQueue).Str("temporal", o.Address).Strs("mcp", host.servers).Msg("spot started")
 	<-ctx.Done()
 	return nil
+}
+
+// agentOf names a spot's agent: what ego groups its calls under.
+func agentOf(kind string) string {
+	if kind == KindReasoning {
+		kind = "review"
+	}
+	return "spot_" + kind
 }

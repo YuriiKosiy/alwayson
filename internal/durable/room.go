@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
@@ -197,26 +198,53 @@ func (l *Leader) deliver(ctx context.Context, c client.Client, m *matrix.Client,
 	}
 	switch {
 	case alias == teamRoom:
-		id, err := l.StartRCA(ctx, RCARequest{Subject: msg.Body})
+		said, err := l.hear(ctx, shortHash(msg.ID), msg.Body)
 		if errors.Is(err, ErrNotReady) {
 			return err
 		}
 		if err != nil {
 			return reply("I could not start that: " + err.Error())
 		}
-		return reply("Working on it as " + id + "; it has its own room.")
-	case alias == reflectionRoom || alias == reviewRoom:
-		return nil // the spot there reads it itself
-	case strings.HasPrefix(alias, busRoomPrefix), strings.HasPrefix(alias, jobRoomPrefix):
-		// The spot reads the room itself; the job is told too, for "stop" and
-		// for a watch that should check now.
-		id := strings.TrimPrefix(strings.TrimPrefix(alias, busRoomPrefix), jobRoomPrefix)
-		err := c.SignalWorkflow(ctx, id, "", SignalMessage, Message{From: from, Text: msg.Body})
-		var gone *serviceerror.NotFound
-		if errors.As(err, &gone) {
-			return reply("This job is over; ask again in the team room.")
+		return reply(said)
+	case alias == rcaRoom:
+		// The spot reads the room itself. The jobs are told too, for "stop" and
+		// for a watch that should check now: the one answered, or all of them.
+		var ids []string
+		if msg.ReplyTo != "" {
+			task, err := m.Event(ctx, leaderUser, msg.Room, msg.ReplyTo)
+			if err != nil {
+				return err
+			}
+			if task.Job != "" {
+				ids = []string{strings.TrimPrefix(task.Job, "watch-")}
+			}
 		}
-		return err
+		if ids == nil {
+			res, err := c.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+				Query: "ExecutionStatus='Running' AND WorkflowType='RCAWorkflow'", PageSize: 20,
+			})
+			if err != nil {
+				return err
+			}
+			for _, e := range res.Executions {
+				ids = append(ids, e.GetExecution().GetWorkflowId())
+			}
+		}
+		told := 0
+		for _, id := range ids {
+			err := c.SignalWorkflow(ctx, id, "", SignalMessage, Message{From: from, Text: msg.Body})
+			var gone *serviceerror.NotFound
+			if errors.As(err, &gone) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			told++
+		}
+		if told == 0 {
+			return reply("No investigation is running. Ask in the team room.")
+		}
 	}
 	return nil
 }
