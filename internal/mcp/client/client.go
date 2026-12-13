@@ -199,9 +199,35 @@ func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool,
 	return tools, nil
 }
 
+// readOnlyTools are the upstream tools that only read. Only these are sent
+// again after a reconnect: any other tool (remember, forget,
+// update_code_graph, or one this list does not know) may already have run on
+// the server before the connection dropped, and repeating it could apply the
+// write twice.
+var readOnlyTools = map[string]bool{
+	"search_graph":      true,
+	"search_graph_docs": true,
+	"get_graph_node":    true,
+	"get_graph_impact":  true,
+	"get_graph_risk":    true,
+	"get_graph_stats":   true,
+	"recall":            true,
+	"list_skills":       true,
+	"get_skill":         true,
+}
+
+// retryAfterReconnect reports whether tool may be repeated after the client
+// reconnected. Tools not known to be read-only are not repeated.
+func retryAfterReconnect(tool string) bool {
+	return readOnlyTools[tool]
+}
+
 // CallTool invokes a tool on a named server. Nil-safe. When the server no
 // longer knows the session (it restarted) or the connection is closed, it
-// connects again once and repeats the call; a tool's own error is not repeated.
+// connects again once. A read-only tool (see readOnlyTools) is then repeated;
+// any other tool is not sent again and the original error is returned, so a
+// write that may have run is not applied twice. The next call uses the new
+// session. A tool's own error is not repeated.
 func (m *Manager) CallTool(ctx context.Context, server, tool string, args map[string]any) (*mcp.CallToolResult, error) {
 	if m == nil {
 		return nil, ErrDisabled
@@ -220,6 +246,11 @@ func (m *Manager) CallTool(ctx context.Context, server, tool string, args map[st
 	session, rerr := m.reconnect(ctx, c)
 	if rerr != nil {
 		m.log.Warn().Err(rerr).Str("server", server).Msg("mcp server reconnect failed")
+		return nil, err
+	}
+	if !retryAfterReconnect(tool) {
+		m.log.Warn().Err(err).Str("server", server).Str("tool", tool).
+			Msg("mcp server reconnected; tool is not known to be read-only and was not repeated")
 		return nil, err
 	}
 	return session.CallTool(ctx, params)
