@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -265,4 +266,33 @@ func indexOf(ss []string, want string) int {
 		}
 	}
 	return -1
+}
+
+// x-ray reads attrs as "key=value,key=value" and refuses the call when a piece
+// between two commas has no "=" (parseAttrs in x-ray's remember tool).
+func TestRememberSendsAValueWithACommaAsOnePair(t *testing.T) {
+	rec := &recordingCaller{fakeCaller: fakeCaller{tools: memoryTools(nil, nil, nil)}}
+	c := New(rec, "xray", zerolog.Nop())
+	extra := map[string]string{
+		"event_name": "alwayson.18a1",
+		"workspace":  "panda",
+		"message":    `admission webhook denied the request: {"name":"alwayson-view","kind":"ClusterRole"}`,
+	}
+	if err := c.Remember(context.Background(), "Event.", "event alwayson.18a1", "event", "web, the frontend", "7d", extra); err != nil {
+		t.Fatal(err)
+	}
+	calls := rec.callsNamed("remember")
+	if len(calls) != 1 {
+		t.Fatalf("remember calls = %d", len(calls))
+	}
+	attrs, _ := calls[0].Args["attrs"].(string)
+	pairs := strings.Split(attrs, ",")
+	for _, pair := range pairs {
+		if k, _, ok := strings.Cut(pair, "="); !ok || strings.TrimSpace(k) == "" {
+			t.Fatalf("x-ray would refuse the piece %q of attrs %q", pair, attrs)
+		}
+	}
+	if want := len(extra) + 2; len(pairs) != want { // and type, about
+		t.Fatalf("attrs hold %d pairs, want %d: %q", len(pairs), want, attrs)
+	}
 }

@@ -288,6 +288,12 @@ func rememberAttrs(typ, about string, extra map[string]string) map[string]string
 	if about != "" {
 		out["about"] = about
 	}
+	// x-ray reads attrs as "key=value,key=value" and refuses a piece without
+	// "=": a comma in a value (an event message that quotes JSON) cut the value
+	// in two and the note was not saved.
+	for k, v := range out {
+		out[k] = strings.ReplaceAll(v, ",", ";")
+	}
 	return out
 }
 
