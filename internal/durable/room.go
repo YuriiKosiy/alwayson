@@ -25,6 +25,9 @@ const (
 	teamRoom      = "alwayson"
 	jobRoomPrefix = "job-"
 	SignalMessage = "message"
+
+	// idleSave is how often the sync position is saved while nobody writes.
+	idleSave = 10 * time.Minute
 )
 
 // Message is what a person wrote to a job.
@@ -128,6 +131,11 @@ func post(ctx workflow.Context, room, speaker, text string) {
 func (l *Leader) listen(ctx context.Context, c client.Client, m *matrix.Client) {
 	since, ready := "", false
 	delivered := map[string]bool{}
+	// The position is account data, and writing account data is itself a sync
+	// update: saved after every sync, it ends the next long poll at once and
+	// the leader syncs in a loop. It is saved after messages, and now and then
+	// so that a restart starts close to where the leader was.
+	var saved time.Time
 	pause := func() {
 		select {
 		case <-ctx.Done():
@@ -186,8 +194,13 @@ func (l *Leader) listen(ctx context.Context, c client.Client, m *matrix.Client) 
 		}
 		since = next
 		clear(delivered)
+		if len(msgs) == 0 && time.Since(saved) < idleSave {
+			continue
+		}
 		if err := m.SaveSince(ctx, leaderUser, since); err != nil {
 			warn(err, "sync position not saved")
+		} else {
+			saved = time.Now()
 		}
 	}
 }
